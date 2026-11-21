@@ -1,0 +1,125 @@
+# Architecture
+
+## Workspace layout
+
+```
+sectorscope/
+├── Cargo.toml                 # workspace, shared deps, release profile
+├── crates/
+│   ├── core/                  # sectorscope-core — all logic
+│   │   └── src/
+│   │       ├── lib.rs         # module exports, version, report schema
+│   │       ├── util.rs        # formatting, mounts, free space, root check
+│   │       ├── device.rs      # enumeration, TargetInfo, open modes, safety helpers
+│   │       ├── smart.rs       # smartctl JSON parse + health heuristics
+│   │       ├── fs.rs          # fs metadata, check/repair plans, gated execution
+│   │       ├── hex.rs         # read-only hex/ASCII window reader
+│   │       ├── scan.rs        # read-only surface scan, error isolation, tiles
+│   │       ├── carve.rs       # signature survey, extraction, manifests
+│   │       ├── safety.rs      # destination/root/mount/confirmation guards
+│   │       └── report.rs      # report paths + atomic JSON read/write
+│   ├── cli/                   # sectorscope-cli
+│   └── gui/                   # sectorscope (eframe/egui)
+└── docs/                      # this manual
+```
+
+The core has no GUI or CLI dependency. It can be embedded in another Rust
+program, a future daemon, or a privileged helper.
+
+## Central types
+
+- `device::TargetInfo` — one selectable object: a disk, partition, optical
+  drive, virtual block device or image file. It carries identity, geometry,
+  bus/removable flags, filesystem hints, mountpoints and the sysfs path.
+  `device::physical_targets()` collapses partitions into their parent disk for
+  the all-drive health sweep.
+- `scan::ScanSnapshot` — a cheap, cloneable progress frame sent over an
+  `mpsc` channel: bytes done/total, percent, tile states, current tile, error
+  counts, speed, ETA.
+- `scan::ScanReport` — the durable JSON result, resumable and schema-tagged.
+- `smart::SmartInfo` + `smart::HealthAssessment` — raw telemetry and the
+  explainable grade derived from it.
+- `fs::FsInfo`/`CheckPlan`/`CheckOutcome` — what could be run, the exact command
+  preview, and the result with an interpretation of the tool's exit code.
+- `hex::HexDump`/`HexRow` — a bounded, read-only byte window with per-row offset,
+  bytes and ASCII gutter, plus truncation/error notes.
+- `carve::SurveyReport` + `Survey` — per-type counts/sizes and the candidate
+  list retained for extraction.
+
+## Data flow: surface scan
+
+```
+GUI or CLI
+   │  ScanOptions
+   ▼
+core::scan::scan(target, options, resume, cancel, on_progress)
+   │
+   ├─ open target read-only (O_DIRECT, fallback buffered)
+   ├─ aligned buffer, chunked sequential reads
+   ├─ on read error: retry, then halve down to one sector,
+   │                 record BadRange, mark tile Error
+   ├─ mark tiles Ok / Slow / Error, emit ScanSnapshot ≥ every 50 ms
+   ├─ optionally read SMART at the end
+   ▼
+ScanReport ──► JSON report  +  final snapshot
+```
+
+The GUI worker thread owns the scan and sends snapshots. The UI thread only
+polls the channel and repaints, so the window stays responsive and the pulsing
+tile animates independently of I/O.
+
+## Data flow: recovery
+
+```
+survey (read-only)                    extract (writes destination only)
+  read entire source in 8 MiB windows   for each selected candidate:
+  find signatures, validate headers       create_new destination file
+  find end marker within type limit       copy [offset, offset+size)
+  classify complete vs unclosed           write manifest JSON
+  per-type stats + space estimate
+        │                                      ▲
+        └──────── candidates (Arc<Vec>) ───────┘
+```
+
+Extraction never re-reads the source through the filesystem and never writes
+to it. The destination is validated first: exists, is a directory, is writable,
+is not on the same physical disk as the source, and has enough free space.
+
+## Threading model (GUI)
+
+| Thread | Work |
+| --- | --- |
+| UI (main) | egui repaint, polls channels, ~60 fps while work is active |
+| Info worker | SMART + filesystem probe for the selected target |
+| Health worker | SMART sweep of every physical drive for the Health tab |
+| Scan worker | one scan at a time; cancel flag is an `AtomicBool` |
+| Recovery worker | survey or extract; one at a time |
+| Check worker | one fsck/repair subprocess |
+| Hex worker | one bounded read-only dump window (maximum 1 MiB) |
+
+Cancellation is cooperative: the scan checks the flag between chunks, so it
+stops within one I/O chunk rather than killing a syscall.
+
+## Report formats
+
+All reports are JSON with `schema` and `tool_version`. They are written
+atomically (temp file + rename) so a crash cannot leave a half-written report.
+
+Default locations (`report::data_dir`):
+
+| Platform | Path |
+| --- | --- |
+| Linux | `$XDG_DATA_HOME`-style `~/.local/share/sectorscope/reports` |
+| macOS | `~/Library/Application Support/SectorScope` |
+| Windows | `%APPDATA%\SectorScope` |
+
+Override with `SECTORSCOPE_DATA_DIR`. Recovery writes a
+`sectorscope-recovery-manifest.json` into the destination.
+
+## Why external tools
+
+`smartctl`, `e2fsck`, `fsck.fat`, `ntfsfix`, `xfs_repair`, `btrfs` and friends
+encode decades of vendor- and filesystem-specific knowledge. Reimplementing
+them would be less safe, not more. SectorScope's job is to *orchestrate* them
+safely, show exactly what will run, and interpret the result. The raw reading,
+signature scanning and safety logic are all native Rust.

@@ -1,0 +1,139 @@
+# SectorScope
+
+SectorScope is a Rust disk-triage toolkit for hard drives, SSDs and removable
+media. It inspects what a drive is, how old and healthy it is, reads the whole
+surface without writing to it, checks and (optionally) repairs filesystems, and
+estimates plus performs by-filetype data recovery.
+
+It ships two front-ends over one shared library:
+
+| Binary | Purpose |
+| --- | --- |
+| `sectorscope` | Desktop GUI (Linux first) with progress bar, pulsing block map and recovery tables. |
+| `sectorscope-cli` | Scriptable CLI, including a recovery mode for headless use. |
+
+> **Status:** Linux is the implemented platform. Windows and macOS are
+> supported by the architecture and documented as roadmap items; they are not
+> yet buildable end-to-end. See [Platform support](docs/platforms.md).
+>
+> **Location note:** the requested `project-root` directory is root-owned on this
+> machine and could not be created without an interactive password. The project
+> lives in `sectorscope`. To move it to `project-root`:
+>
+> ```sh
+> sudo mkdir -p project-root
+> sudo mv sectorscope sectorscope
+> sudo chown -R "$USER":"$USER" sectorscope
+> ```
+
+## What it does
+
+- **Full device inventory** – every disk/partition/optical device via
+  `lsblk --json`, with a sysfs fallback: model, vendor, serial, firmware,
+  transport, size, logical/physical sector size, removable flag, partition
+  table, labels, UUIDs, mountpoints.
+- **Health and age** – SMART via `smartctl -a -j`: overall status, power-on
+  hours (usage age), power cycles, temperature, reallocated/pending/
+  uncorrectable sectors, CRC errors, NVMe wear and bytes written. A
+  conservative, explainable A–F-style grade (`GOOD → AGING → WARNING →
+  CRITICAL`) with a health score and reasons. A background sweep shows the
+  state of **every** physical HDD/SSD/removable drive at once in the **Health**
+  tab, as badges in the target list, and via `sectorscope-cli health`.
+- **Read-only surface scan** – sequential reads with `O_DIRECT` when available,
+  recursively splits a failed read down to a single logical sector, records bad
+  and slow ranges, writes resumable JSON reports.
+- **Hex / ASCII reader** – inspect any byte offset of a disk or image in the
+  GUI **Hex / ASCII** tab or with `sectorscope-cli hex`, with adjustable bytes
+  per line, ASCII gutter, page navigation and colour-coded printable, control
+  and high-bit bytes.
+- **Progress + block map** – GUI progress bar with percentage, throughput, ETA
+  and a whole-device grid of coloured tiles. The tile currently being read
+  pulses white/blue.
+- **Filesystem check/repair** – plans and runs `e2fsck`, `fsck.fat`,
+  `fsck.exfat`, `ntfsfix`, `xfs_repair`, `btrfs check`, `fsck.f2fs`,
+  `fsck.minix`, `fsck.hfsplus` — read-only first, repair only behind explicit
+  gates. Encrypted, RAID, LVM and ZFS targets get safe guidance instead of
+  dangerous automation.
+- **Recovery by filetype** – read-only signature survey for JPEG, PNG, PDF,
+  ZIP/OOXML and GIF, with per-type counts, complete/unclosed sizes, and an
+  estimate of destination space (payload + 5% + 1 MiB). Extraction writes only
+  to a separate destination.
+- **Safety by construction** – raw sources are opened read-only; recovery
+  refuses to write to the source disk; repair requires an unmounted target,
+  root, a backup acknowledgement and the exact string `REPAIR <device>`.
+
+## Quick start (Linux)
+
+Prerequisites (Debian/Kali names):
+
+```sh
+sudo apt install build-essential pkg-config libx11-dev libgl1-mesa-dev \
+    smartmontools util-linux dosfstools exfatprogs e2fsprogs ntfs-3g \
+    xfsprogs btrfs-progs f2fs-tools hfsprogs
+```
+
+Build and test:
+
+```sh
+cd sectorscope
+cargo build --release
+cargo test -p sectorscope-core
+cargo run -q -p sectorscope-cli -- selftest
+```
+
+Run the GUI (raw devices need root):
+
+```sh
+sudo ./target/release/sectorscope
+# or, for an unprivileged demo on an image file:
+WINIT_UNIX_BACKEND=x11 ./target/release/sectorscope
+```
+
+Run the CLI:
+
+```sh
+sudo ./target/release/sectorscope-cli devices
+sudo ./target/release/sectorscope-cli health
+sudo ./target/release/sectorscope-cli info /dev/sdb
+sudo ./target/release/sectorscope-cli hex /dev/sdb --offset 0 --length 512
+sudo ./target/release/sectorscope-cli scan /dev/sdb --report scan.json
+sudo ./target/release/sectorscope-cli recover /dev/sdb --dest ~/recovered --types jpeg,png,pdf
+```
+
+Read-only operations work on image files without root, which is how the
+self-test and CI-style checks run.
+
+## Documentation
+
+Start at [docs/README.md](docs/README.md):
+
+- [Requirements → implementation map](docs/requirements.md)
+- [Architecture](docs/architecture.md)
+- [Safety model](docs/safety.md)
+- [CLI reference](docs/cli.md)
+- [Recovery: types, estimates, limits](docs/recovery.md)
+- [Platform support matrix](docs/platforms.md)
+- [Linux build and packaging](docs/linux-build.md)
+- [Recovering media on another PC over the network](docs/network-recovery.md)
+- [macOS Catalina 10.15 notes](docs/catalina.md)
+- [Windows 95 notes and fallback](docs/windows95.md)
+- [Testing](docs/testing.md)
+- [Roadmap](docs/roadmap.md)
+
+## Short answer: media on another PC on the same network
+
+**Yes, for raw recovery — if the remote machine exposes the block device
+read-only over the network.** Mounting a share over SMB/NFS is *not* enough:
+those protocols expose files, not unallocated sectors, so deleted data is
+invisible. Use read-only NBD over SSH (see
+[docs/network-recovery.md](docs/network-recovery.md)) or image the drive on the
+remote machine and copy the image bit-for-bit. A native authenticated agent is
+on the roadmap.
+
+## Licence
+
+TODO for opencode
+addition of hex/ascii reader, add ascii finder.
+when disk are scanned the window with square representing disk sectors should be scrollable till end of disk
+
+MIT OR Apache-2.0. See [LICENSE.md](LICENSE.md).

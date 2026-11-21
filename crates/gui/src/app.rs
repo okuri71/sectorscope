@@ -1,0 +1,2827 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Vec2};
+use sectorscope_core::carve::{
+    self, Candidate, FileKind, RecoveryOptions, RecoveryReport, RecoverySnapshot, SurveyReport,
+};
+use sectorscope_core::device::{self, TargetInfo, TargetKind};
+use sectorscope_core::fs::{self, CheckOutcome, FsInfo, RepairAuthority};
+use sectorscope_core::hex::{self, HexDump, HexRequest};
+use sectorscope_core::report;
+use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
+use sectorscope_core::smart::{self, HealthAssessment, HealthGrade, SmartInfo};
+use sectorscope_core::util;
+
+use crate::grid;
+
+const ACCENT: Color32 = Color32::from_rgb(64, 196, 210);
+const GREEN: Color32 = Color32::from_rgb(46, 204, 113);
+const YELLOW: Color32 = Color32::from_rgb(241, 196, 15);
+const ORANGE: Color32 = Color32::from_rgb(230, 126, 34);
+const RED: Color32 = Color32::from_rgb(231, 76, 60);
+const MUTED: Color32 = Color32::from_rgb(150, 160, 175);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Health,
+    Scan,
+    Hex,
+    Recover,
+    Check,
+    Log,
+}
+
+struct InfoData {
+    path: PathBuf,
+    smart: SmartInfo,
+    health: HealthAssessment,
+    fs: FsInfo,
+}
+
+#[derive(Clone)]
+struct DiskHealth {
+    target: TargetInfo,
+    smart: SmartInfo,
+    health: HealthAssessment,
+}
+
+struct HealthUi {
+    running: bool,
+    rx: Option<Receiver<Result<Vec<DiskHealth>, String>>>,
+    items: Vec<DiskHealth>,
+    error: Option<String>,
+}
+
+impl Default for HealthUi {
+    fn default() -> Self {
+        Self {
+            running: false,
+            rx: None,
+            items: Vec::new(),
+            error: None,
+        }
+    }
+}
+
+enum ScanMessage {
+    Progress(ScanSnapshot),
+    Done {
+        result: Result<ScanReport, String>,
+        report_path: Option<PathBuf>,
+        save_error: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+struct SurveyState {
+    report: SurveyReport,
+    candidates: Arc<Vec<Candidate>>,
+}
+
+enum RecoveryMessage {
+    Progress(RecoverySnapshot),
+    SurveyDone(Result<SurveyState, String>),
+    ExtractDone(Result<RecoveryReport, String>),
+}
+
+struct ScanUi {
+    running: bool,
+    cancel: Arc<AtomicBool>,
+    rx: Option<Receiver<ScanMessage>>,
+    snapshot: Option<ScanSnapshot>,
+    report: Option<ScanReport>,
+    report_path: Option<PathBuf>,
+    error: Option<String>,
+    tiles: usize,
+    slow_ms: u64,
+    direct: bool,
+    include_smart: bool,
+    stop_on_error: bool,
+}
+
+impl Default for ScanUi {
+    fn default() -> Self {
+        Self {
+            running: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx: None,
+            snapshot: None,
+            report: None,
+            report_path: None,
+            error: None,
+            tiles: 4096,
+            slow_ms: 750,
+            direct: true,
+            include_smart: true,
+            stop_on_error: false,
+        }
+    }
+}
+
+struct RecoveryUi {
+    destination: String,
+    kinds: Vec<FileKind>,
+    min_size: u64,
+    salvage: bool,
+    running: bool,
+    cancel: Arc<AtomicBool>,
+    rx: Option<Receiver<RecoveryMessage>>,
+    snapshot: Option<RecoverySnapshot>,
+    survey: Option<SurveyState>,
+    report: Option<RecoveryReport>,
+    error: Option<String>,
+}
+
+impl Default for RecoveryUi {
+    fn default() -> Self {
+        Self {
+            destination: default_recovery_destination(),
+            kinds: FileKind::ALL.to_vec(),
+            min_size: 512,
+            salvage: false,
+            running: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx: None,
+            snapshot: None,
+            survey: None,
+            report: None,
+            error: None,
+        }
+    }
+}
+
+struct CheckUi {
+    use_repair: bool,
+    running: bool,
+    rx: Option<Receiver<Result<CheckOutcome, String>>>,
+    outcome: Option<CheckOutcome>,
+    error: Option<String>,
+    acknowledge_backup: bool,
+    confirmation: String,
+}
+impl Default for CheckUi {
+    fn default() -> Self {
+        Self {
+            use_repair: false,
+            running: false,
+            rx: None,
+            outcome: None,
+            error: None,
+            acknowledge_backup: false,
+            confirmation: String::new(),
+        }
+    }
+}
+
+struct HexOutcome {
+    path: PathBuf,
+    result: Result<HexDump, String>,
+}
+
+struct HexUi {
+    offset_text: String,
+    length_text: String,
+    width: usize,
+    show_ascii: bool,
+    loading: bool,
+    /// Whether the tab has already tried to load this target automatically.
+    auto_loaded: bool,
+    rx: Option<Receiver<HexOutcome>>,
+    dump: Option<HexDump>,
+    error: Option<String>,
+}
+
+impl Default for HexUi {
+    fn default() -> Self {
+        Self {
+            offset_text: "0".to_string(),
+            length_text: "512".to_string(),
+            width: 16,
+            show_ascii: true,
+            loading: false,
+            auto_loaded: false,
+            rx: None,
+            dump: None,
+            error: None,
+        }
+    }
+}
+
+pub struct SectorScopeApp {
+    tab: Tab,
+    targets: Vec<TargetInfo>,
+    selected_path: Option<PathBuf>,
+    target: Option<TargetInfo>,
+    custom_path: String,
+    smart: Option<SmartInfo>,
+    health: Option<HealthAssessment>,
+    fs_info: Option<FsInfo>,
+    info_loading: bool,
+    info_rx: Option<Receiver<InfoData>>,
+    health_scan: HealthUi,
+    scan: ScanUi,
+    recovery: RecoveryUi,
+    check: CheckUi,
+    hex: HexUi,
+    logs: Vec<String>,
+    status: String,
+}
+
+impl Default for SectorScopeApp {
+    fn default() -> Self {
+        Self {
+            tab: Tab::Overview,
+            targets: Vec::new(),
+            selected_path: None,
+            target: None,
+            custom_path: String::new(),
+            smart: None,
+            health: None,
+            fs_info: None,
+            info_loading: false,
+            info_rx: None,
+            health_scan: HealthUi::default(),
+            scan: ScanUi::default(),
+            recovery: RecoveryUi::default(),
+            check: CheckUi::default(),
+            hex: HexUi::default(),
+            logs: Vec::new(),
+            status: "Ready".to_string(),
+        }
+    }
+}
+
+impl SectorScopeApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_style(&cc.egui_ctx);
+        let mut app = Self::default();
+        app.log("SectorScope started. Raw source access is read-only by default.");
+        app.refresh_targets();
+        app
+    }
+
+    fn log(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let stamp = util::now_rfc3339();
+        let time = stamp.get(11..19).unwrap_or("--:--:--");
+        self.logs.push(format!("[{time}] {message}"));
+        if self.logs.len() > 800 {
+            self.logs.drain(0..200);
+        }
+        self.status = message;
+    }
+
+    fn refresh_targets(&mut self) {
+        match device::list_targets() {
+            Ok(targets) => {
+                let previous = self.selected_path.clone();
+                self.targets = targets;
+                self.log(format!("Found {} block target(s).", self.targets.len()));
+                if let Some(path) = previous {
+                    if let Some(target) = self
+                        .targets
+                        .iter()
+                        .find(|target| target.path == path)
+                        .cloned()
+                    {
+                        self.target = Some(target);
+                    } else {
+                        self.selected_path = None;
+                        self.target = None;
+                    }
+                }
+                if self.target.is_none() {
+                    let candidate = self
+                        .targets
+                        .iter()
+                        .find(|target| target.filesystem.is_some())
+                        .cloned()
+                        .or_else(|| {
+                            self.targets
+                                .iter()
+                                .find(|target| target.kind == TargetKind::Disk)
+                                .cloned()
+                        })
+                        .or_else(|| self.targets.first().cloned());
+                    if let Some(target) = candidate {
+                        self.select_target(target);
+                    }
+                }
+                self.start_health_scan();
+            }
+            Err(error) => {
+                self.log(format!("Could not enumerate devices: {error}"));
+            }
+        }
+    }
+
+    fn stop_background(&mut self) {
+        self.scan.cancel.store(true, Ordering::SeqCst);
+        self.recovery.cancel.store(true, Ordering::SeqCst);
+        self.scan.running = false;
+        self.scan.rx = None;
+        self.recovery.running = false;
+        self.recovery.rx = None;
+        self.check.running = false;
+        self.check.rx = None;
+        self.hex.loading = false;
+        self.hex.rx = None;
+    }
+
+    fn select_target(&mut self, target: TargetInfo) {
+        self.stop_background();
+        self.selected_path = Some(target.path.clone());
+        self.target = Some(target.clone());
+        self.smart = None;
+        self.health = None;
+        self.fs_info = None;
+        self.info_loading = true;
+        self.scan.snapshot = None;
+        self.scan.report = None;
+        self.scan.report_path = None;
+        self.scan.error = None;
+        self.recovery.survey = None;
+        self.recovery.report = None;
+        self.recovery.snapshot = None;
+        self.recovery.error = None;
+        self.check.outcome = None;
+        self.check.error = None;
+        self.check.acknowledge_backup = false;
+        self.check.confirmation.clear();
+        self.hex.dump = None;
+        self.hex.error = None;
+        self.hex.loading = false;
+        self.hex.rx = None;
+        self.hex.auto_loaded = false;
+        self.log(format!(
+            "Selected {} ({}, {}).",
+            target.path.display(),
+            target.kind.label(),
+            util::human_bytes(target.size_bytes)
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        self.info_rx = Some(rx);
+        let path = target.path.clone();
+        std::thread::spawn(move || {
+            let smart = smart::read_smart(&target);
+            let health = smart::assess(&smart, target.rotational);
+            let fs = fs::inspect_fs(&target, true);
+            let _ = tx.send(InfoData {
+                path,
+                smart,
+                health,
+                fs,
+            });
+        });
+    }
+
+    fn poll_info(&mut self) {
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.info_rx {
+            match rx.try_recv() {
+                Ok(data) => received = Some(data),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if let Some(data) = received {
+            if Some(&data.path) == self.selected_path.as_ref() {
+                self.smart = Some(data.smart);
+                self.health = Some(data.health);
+                self.fs_info = Some(data.fs);
+            }
+            self.info_loading = false;
+            self.info_rx = None;
+        } else if disconnected {
+            self.info_loading = false;
+            self.info_rx = None;
+            self.log("Information worker disconnected before returning data.");
+        }
+    }
+
+    fn poll_scan(&mut self) {
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.scan.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(message) => messages.push(message),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.scan.rx = None;
+            if self.scan.running {
+                self.scan.running = false;
+                self.scan.error = Some("scan worker stopped unexpectedly".to_string());
+            }
+        }
+        for message in messages {
+            match message {
+                ScanMessage::Progress(snapshot) => self.scan.snapshot = Some(snapshot),
+                ScanMessage::Done {
+                    result,
+                    report_path,
+                    save_error,
+                } => {
+                    self.scan.running = false;
+                    match result {
+                        Ok(report) => {
+                            let bad = report.error_events;
+                            let bytes = report.bytes_read;
+                            self.scan.report = Some(report);
+                            self.scan.report_path = report_path;
+                            if let Some(error) = save_error {
+                                self.log(format!("Scan finished but report save failed: {error}"));
+                            } else {
+                                self.log(format!(
+                                    "Scan finished: {} read, {} unreadable sector event(s).",
+                                    util::human_bytes(bytes),
+                                    bad
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            self.scan.error = Some(error.clone());
+                            self.log(format!("Scan failed: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_recovery(&mut self) {
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.recovery.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(message) => messages.push(message),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.recovery.rx = None;
+            if self.recovery.running {
+                self.recovery.running = false;
+                self.recovery.error = Some("recovery worker stopped unexpectedly".to_string());
+            }
+        }
+        for message in messages {
+            match message {
+                RecoveryMessage::Progress(snapshot) => {
+                    self.recovery.snapshot = Some(snapshot);
+                }
+                RecoveryMessage::SurveyDone(result) => {
+                    self.recovery.running = false;
+                    match result {
+                        Ok(survey) => {
+                            self.log(format!(
+                                "Recovery survey: {} complete candidate(s), {} payload.",
+                                survey.report.complete_candidates,
+                                util::human_bytes(survey.report.complete_bytes)
+                            ));
+                            self.recovery.report = None;
+                            self.recovery.survey = Some(survey);
+                        }
+                        Err(error) => {
+                            self.recovery.error = Some(error.clone());
+                            self.log(format!("Recovery survey failed: {error}"));
+                        }
+                    }
+                }
+                RecoveryMessage::ExtractDone(result) => {
+                    self.recovery.running = false;
+                    match result {
+                        Ok(recovery) => {
+                            self.log(format!(
+                                "Recovery extracted {} file(s), {} written.",
+                                recovery.files.len(),
+                                util::human_bytes(recovery.bytes_written)
+                            ));
+                            self.recovery.report = Some(recovery);
+                        }
+                        Err(error) => {
+                            self.recovery.error = Some(error.clone());
+                            self.log(format!("Recovery extraction failed: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_check(&mut self) {
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.check.rx {
+            match rx.try_recv() {
+                Ok(result) => received = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if disconnected {
+            self.check.rx = None;
+            if self.check.running {
+                self.check.running = false;
+                self.check.error = Some("check worker stopped unexpectedly".to_string());
+            }
+        }
+        if let Some(result) = received {
+            self.check.running = false;
+            self.check.rx = None;
+            match result {
+                Ok(outcome) => {
+                    self.log(format!(
+                        "Filesystem check: {} ({})",
+                        if outcome.success { "success" } else { "attention" },
+                        outcome.interpretation
+                    ));
+                    self.check.outcome = Some(outcome);
+                    self.check.error = None;
+                }
+                Err(error) => {
+                    self.check.error = Some(error.clone());
+                    self.log(format!("Filesystem check failed: {error}"));
+                }
+            }
+        }
+    }
+
+    fn poll_hex(&mut self) {
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.hex.rx {
+            match rx.try_recv() {
+                Ok(outcome) => received = Some(outcome),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if disconnected {
+            self.hex.rx = None;
+            if self.hex.loading {
+                self.hex.loading = false;
+                self.hex.error = Some("hex worker stopped unexpectedly".to_string());
+            }
+        }
+        if let Some(outcome) = received {
+            self.hex.loading = false;
+            self.hex.rx = None;
+            if Some(&outcome.path) != self.selected_path.as_ref() {
+                return;
+            }
+            match outcome.result {
+                Ok(dump) => {
+                    let message = match &dump.error {
+                        Some(error) => format!(
+                            "Hex read at 0x{:x}: {} byte(s), then {error}",
+                            dump.offset, dump.bytes_read
+                        ),
+                        None => format!(
+                            "Hex read at 0x{:x}: {} byte(s).",
+                            dump.offset, dump.bytes_read
+                        ),
+                    };
+                    self.log(message);
+                    self.hex.dump = Some(dump);
+                    self.hex.error = None;
+                }
+                Err(error) => {
+                    self.hex.error = Some(error.clone());
+                    self.log(format!("Hex read failed: {error}"));
+                }
+            }
+        }
+    }
+
+    fn start_hex_read(&mut self) {
+        if self.hex.loading {
+            return;
+        }
+        let Some(target) = self.target.clone() else {
+            self.hex.error = Some("Select a target first.".to_string());
+            return;
+        };
+        let offset = match util::parse_size(&self.hex.offset_text) {
+            Ok(value) => value,
+            Err(error) => {
+                self.hex.error = Some(format!("Invalid offset: {error}"));
+                return;
+            }
+        };
+        let length = match util::parse_size(&self.hex.length_text) {
+            Ok(value) => value,
+            Err(error) => {
+                self.hex.error = Some(format!("Invalid length: {error}"));
+                return;
+            }
+        };
+        if length == 0 {
+            self.hex.error = Some("Length must be greater than zero.".to_string());
+            return;
+        }
+
+        let request = HexRequest {
+            offset,
+            length,
+            width: self.hex.width,
+        };
+        let (tx, rx) = mpsc::channel();
+        self.hex.rx = Some(rx);
+        self.hex.loading = true;
+        self.hex.error = None;
+        self.hex.auto_loaded = true;
+        let path = target.path.clone();
+        self.log(format!(
+            "Reading {} byte(s) at 0x{offset:x} from {}.",
+            request.length.min(hex::MAX_WINDOW),
+            target.path.display()
+        ));
+
+        std::thread::spawn(move || {
+            let result = hex::read(&target, &request).map_err(|error| error.to_string());
+            let _ = tx.send(HexOutcome { path, result });
+        });
+    }
+
+    fn start_health_scan(&mut self) {
+        if self.health_scan.running {
+            return;
+        }
+        let targets = match device::physical_targets() {
+            Ok(targets) => targets,
+            Err(error) => {
+                self.health_scan.error = Some(error.to_string());
+                self.log(format!("Could not enumerate drives for health scan: {error}"));
+                return;
+            }
+        };
+        if targets.is_empty() {
+            self.health_scan.items.clear();
+            self.health_scan.error = None;
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.health_scan.rx = Some(rx);
+        self.health_scan.running = true;
+        self.health_scan.error = None;
+        self.log(format!(
+            "Checking SMART health of {} drive(s)...",
+            targets.len()
+        ));
+
+        std::thread::spawn(move || {
+            let mut items = Vec::with_capacity(targets.len());
+            for target in targets {
+                let smart = smart::read_smart(&target);
+                let health = smart::assess(&smart, target.rotational);
+                items.push(DiskHealth {
+                    target,
+                    smart,
+                    health,
+                });
+            }
+            let _ = tx.send(Ok(items));
+        });
+    }
+
+    fn poll_health(&mut self) {
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.health_scan.rx {
+            match rx.try_recv() {
+                Ok(result) => received = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if disconnected {
+            self.health_scan.rx = None;
+            if self.health_scan.running {
+                self.health_scan.running = false;
+                self.health_scan.error = Some("health worker stopped unexpectedly".to_string());
+            }
+        }
+        if let Some(result) = received {
+            self.health_scan.rx = None;
+            self.health_scan.running = false;
+            match result {
+                Ok(items) => {
+                    let attention = items
+                        .iter()
+                        .filter(|item| item.health.grade >= HealthGrade::Warning)
+                        .count();
+                    let unknown = items
+                        .iter()
+                        .filter(|item| item.health.grade == HealthGrade::Unknown)
+                        .count();
+                    self.log(format!(
+                        "Health scan complete: {} drive(s), {} need attention, {} unknown.",
+                        items.len(),
+                        attention,
+                        unknown
+                    ));
+                    self.health_scan.items = items;
+                    self.health_scan.error = None;
+                }
+                Err(error) => {
+                    self.health_scan.error = Some(error.clone());
+                    self.log(format!("Health scan failed: {error}"));
+                }
+            }
+        }
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        self.poll_info();
+        self.poll_health();
+        self.poll_scan();
+        self.poll_recovery();
+        self.poll_check();
+        self.poll_hex();
+        if self.info_loading
+            || self.health_scan.running
+            || self.scan.running
+            || self.recovery.running
+            || self.check.running
+            || self.hex.loading
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn start_scan(&mut self) {
+        let Some(target) = self.target.clone() else {
+            self.scan.error = Some("Select a target first.".to_string());
+            return;
+        };
+        if target.is_block_device() && !util::is_root() {
+            self.scan.error = Some(
+                "Raw block-device access needs root. Relaunch the GUI with sudo (or install the \
+                 planned privileged helper). Image-file scans do not need root."
+                    .to_string(),
+            );
+            self.log("Scan refused: raw device access needs root.");
+            return;
+        }
+
+        let options = ScanOptions {
+            chunk_size: 4 * 1024 * 1024,
+            tiles: self.scan.tiles,
+            slow_threshold_ms: self.scan.slow_ms,
+            max_retries: 1,
+            stop_on_error: self.scan.stop_on_error,
+            direct_io: self.scan.direct,
+            include_smart: self.scan.include_smart,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan.cancel = cancel.clone();
+        self.scan.running = true;
+        self.scan.snapshot = None;
+        self.scan.report = None;
+        self.scan.report_path = None;
+        self.scan.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.scan.rx = Some(rx);
+        self.log(format!(
+            "Starting read-only scan of {} ({} tiles).",
+            target.path.display(),
+            self.scan.tiles
+        ));
+
+        std::thread::spawn(move || {
+            let result = scan::scan(&target, &options, None, &cancel, |snapshot| {
+                let _ = tx.send(ScanMessage::Progress(snapshot.clone()));
+            });
+            match result {
+                Ok(report) => {
+                    let report_path = report::default_report_path("scan", &target.name);
+                    let save_error = report::write_json(&report_path, &report)
+                        .err()
+                        .map(|error| error.to_string());
+                    let _ = tx.send(ScanMessage::Done {
+                        result: Ok(report),
+                        report_path: Some(report_path),
+                        save_error,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(ScanMessage::Done {
+                        result: Err(error.to_string()),
+                        report_path: None,
+                        save_error: None,
+                    });
+                }
+            }
+        });
+    }
+
+    fn start_survey(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let destination = PathBuf::from(self.recovery.destination.trim());
+        if destination.as_os_str().is_empty() {
+            self.recovery.error = Some("Choose a recovery destination folder.".to_string());
+            return;
+        }
+        if let Err(error) = std::fs::create_dir_all(&destination) {
+            self.recovery.error = Some(format!(
+                "Could not create {}: {error}",
+                destination.display()
+            ));
+            return;
+        }
+        if self.recovery.kinds.is_empty() {
+            self.recovery.error = Some("Select at least one file type.".to_string());
+            return;
+        }
+        let mut options = RecoveryOptions::new(self.recovery.kinds.clone(), destination);
+        options.min_size = self.recovery.min_size;
+        options.salvage_truncated = self.recovery.salvage;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.recovery.cancel = cancel.clone();
+        self.recovery.running = true;
+        self.recovery.snapshot = None;
+        self.recovery.survey = None;
+        self.recovery.report = None;
+        self.recovery.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.recovery.rx = Some(rx);
+        self.log("Starting read-only recovery survey...");
+        std::thread::spawn(move || {
+            let result = carve::survey(&target, &options, &cancel, |snapshot| {
+                let _ = tx.send(RecoveryMessage::Progress(snapshot.clone()));
+            });
+            let message = match result {
+                Ok(survey) => RecoveryMessage::SurveyDone(Ok(SurveyState {
+                    report: survey.report,
+                    candidates: Arc::new(survey.candidates),
+                })),
+                Err(error) => RecoveryMessage::SurveyDone(Err(error.to_string())),
+            };
+            let _ = tx.send(message);
+        });
+    }
+
+    fn start_extract(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let Some(survey) = self.recovery.survey.clone() else {
+            self.recovery.error = Some("Run a survey first.".to_string());
+            return;
+        };
+        let mut options =
+            RecoveryOptions::new(self.recovery.kinds.clone(), PathBuf::from(&self.recovery.destination));
+        options.min_size = self.recovery.min_size;
+        options.salvage_truncated = self.recovery.salvage;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.recovery.cancel = cancel.clone();
+        self.recovery.running = true;
+        self.recovery.snapshot = None;
+        self.recovery.report = None;
+        self.recovery.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.recovery.rx = Some(rx);
+        self.log("Extracting selected recoverable files...");
+        std::thread::spawn(move || {
+            let result = carve::extract(&target, &survey.candidates, &options, &cancel, |snapshot| {
+                let _ = tx.send(RecoveryMessage::Progress(snapshot.clone()));
+            });
+            let message = match result {
+                Ok(report) => RecoveryMessage::ExtractDone(Ok(report)),
+                Err(error) => RecoveryMessage::ExtractDone(Err(error.to_string())),
+            };
+            let _ = tx.send(message);
+        });
+    }
+
+    fn start_check(&mut self, repair: bool) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let Some(fs_info) = self.fs_info.clone() else {
+            self.check.error = Some("Filesystem information is still loading.".to_string());
+            return;
+        };
+        let plan = if repair {
+            fs_info.repair.clone()
+        } else {
+            fs_info.check.clone()
+        };
+        let Some(plan) = plan else {
+            self.check.error = Some("No plan available for this filesystem.".to_string());
+            return;
+        };
+
+        let authority = if repair {
+            Some(RepairAuthority {
+                confirmation: self.check.confirmation.clone(),
+                acknowledge_backup: self.check.acknowledge_backup,
+            })
+        } else {
+            None
+        };
+        self.check.running = true;
+        self.check.outcome = None;
+        self.check.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.check.rx = Some(rx);
+        self.log(format!(
+            "Running {} filesystem {} on {}...",
+            if repair { "repair" } else { "read-only check" },
+            plan.command_preview,
+            target.path.display()
+        ));
+        std::thread::spawn(move || {
+            let result = fs::run_check(&target, &plan, repair, authority.as_ref())
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        let mut refresh = false;
+        egui::TopBottomPanel::top("top")
+            .exact_height(48.0)
+            .show(ctx, |ui| {
+                let compact = ui.available_width() < 1180.0;
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new("SectorScope")
+                            .size(20.0)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    if !compact {
+                        ui.label(
+                            RichText::new("disk triage & recovery")
+                                .small()
+                                .color(MUTED),
+                        );
+                    }
+                    ui.separator();
+                    ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
+                    ui.selectable_value(&mut self.tab, Tab::Health, "Health");
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Scan,
+                        if compact { "Scan" } else { "Surface scan" },
+                    );
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Hex,
+                        if compact { "Hex" } else { "Hex / ASCII" },
+                    );
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Recover,
+                        if compact { "Recover" } else { "Recovery" },
+                    );
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Check,
+                        if compact { "Check" } else { "Check / repair" },
+                    );
+                    ui.selectable_value(&mut self.tab, Tab::Log, "Log");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(if compact { "Refresh" } else { "Refresh devices" })
+                            .clicked()
+                        {
+                            refresh = true;
+                        }
+                        let (label, color) = if util::is_root() {
+                            ("root", GREEN)
+                        } else {
+                            ("user mode", YELLOW)
+                        };
+                        ui.label(RichText::new(label).small().color(color));
+                        ui.label(
+                            RichText::new(if compact {
+                                "READ-ONLY"
+                            } else {
+                                "READ-ONLY DEFAULT"
+                            })
+                            .small()
+                            .strong()
+                            .color(GREEN),
+                        );
+                    });
+                });
+            });
+        if refresh {
+            self.refresh_targets();
+        }
+    }
+
+    fn left_panel(&mut self, ctx: &egui::Context) {
+        let mut selected = None;
+        let mut open_path = false;
+        let health_items = self.health_scan.items.clone();
+        egui::SidePanel::left("targets")
+            .resizable(true)
+            .default_width(350.0)
+            .min_width(260.0)
+            .max_width(520.0)
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.heading("Targets");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Refresh").clicked() {
+                            self.refresh_targets();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Open").clicked() {
+                            open_path = true;
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_path)
+                                .hint_text("/dev/sdb or /path/image.img")
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                ui.separator();
+
+                // Reserve the footer before the list so it can never overlap the
+                // last targets.  Measure the wrapped text so the reserved height
+                // matches the current panel width.
+                let footer_height = {
+                    let width = ui.available_width();
+                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    let spacing = ui.spacing().item_spacing.y;
+                    let measure = |text: &str| {
+                        ui.fonts(|fonts| {
+                            fonts
+                                .layout(text.to_owned(), font.clone(), Color32::WHITE, width)
+                                .size()
+                                .y
+                        })
+                    };
+                    let mut height = 10.0;
+                    if !util::is_root() {
+                        height +=
+                            measure("Raw devices need sudo. Image files work unprivileged.")
+                                + spacing;
+                    }
+                    height += measure("Never write recovered data to the source disk.");
+                    height + 6.0
+                };
+                egui::TopBottomPanel::bottom("targets_footer")
+                    .frame(egui::Frame::NONE)
+                    .exact_height(footer_height)
+                    .show_inside(ui, |ui| {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        if !util::is_root() {
+                            ui.label(
+                                RichText::new(
+                                    "Raw devices need sudo. Image files work unprivileged.",
+                                )
+                                .small()
+                                .color(YELLOW),
+                            );
+                        }
+                        ui.label(
+                            RichText::new("Never write recovered data to the source disk.")
+                                .small()
+                                .color(MUTED),
+                        );
+                    });
+
+                let targets = self.targets.clone();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if targets.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No block devices found. You can still open a disk image file.",
+                                )
+                                .color(MUTED),
+                            );
+                        }
+                        for target in targets {
+                            let is_selected = self.selected_path.as_ref() == Some(&target.path);
+                            let title = format!(
+                                "{}   {}",
+                                target.name,
+                                util::human_bytes(target.size_bytes)
+                            );
+                            let disk_key = device::resolve_disk_path(&target);
+                            let disk_health = health_items
+                                .iter()
+                                .find(|item| device::resolve_disk_path(&item.target) == disk_key);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::SelectableLabel::new(
+                                        is_selected,
+                                        RichText::new(title).strong(),
+                                    ))
+                                    .clicked()
+                                {
+                                    selected = Some(target.clone());
+                                }
+                                if let Some(item) = disk_health {
+                                    ui.label(
+                                        RichText::new(item.health.grade.label())
+                                            .small()
+                                            .strong()
+                                            .color(grade_color(item.health.grade)),
+                                    );
+                                }
+                            });
+                            let mut line = format!(
+                                "{} • {}",
+                                target.kind.label(),
+                                target.filesystem.as_deref().unwrap_or("no filesystem")
+                            );
+                            if target.removable {
+                                line.push_str(" • removable");
+                            }
+                            if !target.mountpoints.is_empty() {
+                                line.push_str(" • mounted");
+                            }
+                            ui.label(RichText::new(line).small().color(if target.mountpoints.is_empty() {
+                                MUTED
+                            } else {
+                                YELLOW
+                            }));
+                            if let Some(model) = &target.model {
+                                ui.label(
+                                    RichText::new(truncate(model, 42))
+                                        .small()
+                                        .color(Color32::from_gray(120)),
+                                );
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+
+        if open_path {
+            let path = PathBuf::from(self.custom_path.trim());
+            if path.as_os_str().is_empty() {
+                return;
+            }
+            match device::inspect_target(&path) {
+                Ok(target) => self.select_target(target),
+                Err(error) => self.log(format!("Could not open {}: {error}", path.display())),
+            }
+        }
+        if let Some(target) = selected {
+            self.select_target(target);
+        }
+    }
+
+    fn bottom_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("SectorScope v{}", sectorscope_core::VERSION))
+                        .small()
+                        .color(MUTED),
+                );
+                ui.separator();
+                if let Some(target) = &self.target {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} • {} • {}",
+                            target.name,
+                            util::human_bytes(target.size_bytes),
+                            target.kind.label()
+                        ))
+                        .small(),
+                    );
+                } else {
+                    ui.label(RichText::new("no target selected").small().color(MUTED));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&self.status).small().color(MUTED));
+                });
+            });
+        });
+    }
+
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("SectorScope")
+                    .size(42.0)
+                    .strong()
+                    .color(ACCENT),
+            );
+            ui.label(
+                RichText::new("Read-only disk triage, surface scan and file carving")
+                    .size(16.0)
+                    .color(MUTED),
+            );
+            ui.add_space(16.0);
+            ui.label("1. Select a disk or partition on the left.");
+            ui.label("2. Open the Health tab to see every drive's state and usage age.");
+            ui.label("3. Review SMART health, usage age and filesystem metadata.");
+            ui.label("4. Run a read-only surface scan and watch the block map.");
+            ui.label("5. Inspect raw bytes at any offset in the Hex / ASCII tab.");
+            ui.label("6. Survey recoverable files by type, then extract to a separate disk.");
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new(
+                    "No writes are made to the source. Filesystem repair is gated behind an \
+                     exact confirmation string.",
+                )
+                .color(YELLOW),
+            );
+        });
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.target.clone() else {
+            self.welcome(ui);
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.heading(target.display_name());
+            badge(ui, target.kind.label(), ACCENT);
+            if target.removable {
+                badge(ui, "removable", YELLOW);
+            }
+            if !target.mountpoints.is_empty() {
+                badge(ui, "mounted", ORANGE);
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                "{}   •   {}   •   {}",
+                target.path.display(),
+                util::human_bytes(target.size_bytes),
+                target.media_type()
+            ))
+            .color(MUTED),
+        );
+        ui.add_space(8.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.health_card(ui);
+                self.identity_card(ui, &target);
+                self.filesystem_card(ui);
+                self.safety_card(ui, &target);
+            });
+    }
+
+    fn health_card(&mut self, ui: &mut egui::Ui) {
+        let health = self.health.clone();
+        let smart = self.smart.clone();
+        let loading = self.info_loading;
+        card(ui, "Health & age", |ui| {
+            if loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading SMART telemetry and filesystem metadata...");
+                });
+                return;
+            }
+            match health {
+                Some(health) => {
+                    let color = grade_color(health.grade);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(health.grade.label())
+                                .size(26.0)
+                                .strong()
+                                .color(color),
+                        );
+                        ui.label(health.summary.clone());
+                    });
+                    if let Some(score) = health.score {
+                        ui.add(
+                            egui::ProgressBar::new(score as f32 / 100.0)
+                                .desired_width(ui.available_width().min(420.0))
+                                .fill(color)
+                                .text(format!("health score {score}/100")),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    egui::Grid::new("health_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
+                            if let Some(hours) = smart.as_ref().and_then(|smart| smart.power_on_hours) {
+                                kv(ui, "Power-on hours", format!("{hours} h"));
+                                kv(
+                                    ui,
+                                    "Usage age",
+                                    format!(
+                                        "{:.1} days ({:.2} years of power-on time)",
+                                        hours as f64 / 24.0,
+                                        hours as f64 / 8760.0
+                                    ),
+                                );
+                            } else if let Some(days) = health.usage_age_days {
+                                kv(ui, "Usage age", format!("{days:.1} days"));
+                            } else {
+                                kv(ui, "Usage age", "unknown");
+                            }
+                            kv(ui, "Calendar age", "unknown (not exposed by SMART)");
+                            if let Some(smart) = &smart {
+                                if let Some(cycles) = smart.power_cycles {
+                                    kv(ui, "Power cycles", cycles.to_string());
+                                }
+                                if let Some(temp) = smart.temperature_c {
+                                    kv(ui, "Temperature", format!("{temp:.0} C"));
+                                }
+                                if let Some(value) = smart.reallocated_sectors {
+                                    kv(ui, "Reallocated sectors", value.to_string());
+                                }
+                                if let Some(value) = smart.pending_sectors {
+                                    kv(ui, "Pending sectors", value.to_string());
+                                }
+                                if let Some(value) = smart.uncorrectable_sectors {
+                                    kv(ui, "Uncorrectable sectors", value.to_string());
+                                }
+                                if let Some(value) = smart.crc_errors {
+                                    kv(ui, "Interface CRC errors", value.to_string());
+                                }
+                                if let Some(used) = smart.nvme_percentage_used {
+                                    kv(ui, "NVMe endurance used", format!("{used}%"));
+                                }
+                                if let Some(written) = smart.total_bytes_written {
+                                    kv(ui, "Total written", util::human_bytes(written));
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(health.calendar_age_note.clone())
+                            .small()
+                            .color(MUTED),
+                    );
+                    if !health.reasons.is_empty() {
+                        ui.add_space(4.0);
+                        for reason in &health.reasons {
+                            ui.label(format!("• {reason}"));
+                        }
+                    }
+                }
+                None => {
+                    ui.label("No health data yet.");
+                    if let Some(smart) = &smart {
+                        if let Some(error) = &smart.error {
+                            ui.label(RichText::new(error.clone()).color(ORANGE));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn identity_card(&mut self, ui: &mut egui::Ui, target: &TargetInfo) {
+        card(ui, "Identity & geometry", |ui| {
+            egui::Grid::new("identity_grid")
+                .num_columns(2)
+                .spacing([16.0, 4.0])
+                .show(ui, |ui| {
+                    kv(ui, "Path", target.path.display().to_string());
+                    kv(ui, "Type", target.kind.label().to_string());
+                    kv(ui, "Size", format!("{} ({} bytes)", util::human_bytes(target.size_bytes), target.size_bytes));
+                    kv(ui, "Model", target.model.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(ui, "Vendor", target.vendor.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(ui, "Serial", target.serial.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(ui, "Firmware", target.firmware.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(ui, "Transport", target.transport.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(ui, "Media", target.media_type().to_string());
+                    kv(
+                        ui,
+                        "Sector size",
+                        format!(
+                            "logical {} / physical {}",
+                            target.logical_sector_size,
+                            target
+                                .physical_sector_size
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "unknown".to_string())
+                        ),
+                    );
+                    kv(ui, "Read-only flag", yes_no(target.read_only));
+                    kv(ui, "Removable", yes_no(target.removable));
+                    kv(ui, "Parent disk", target.parent.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(
+                        ui,
+                        "Partition table",
+                        target.partition_table.clone().unwrap_or_else(|| "-".to_string()),
+                    );
+                    kv(ui, "Label", target.label.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(ui, "UUID", target.uuid.clone().unwrap_or_else(|| "-".to_string()));
+                    if let Some(smart) = &self.smart {
+                        if let Some(serial) = &smart.serial {
+                            if target.serial.is_none() {
+                                kv(ui, "SMART serial", serial.clone());
+                            }
+                        }
+                    }
+                });
+        });
+    }
+
+    fn filesystem_card(&mut self, ui: &mut egui::Ui) {
+        let fs_info = self.fs_info.clone();
+        card(ui, "Filesystem", |ui| {
+            let Some(info) = fs_info else {
+                ui.label("Loading filesystem information...");
+                return;
+            };
+            egui::Grid::new("fs_grid")
+                .num_columns(2)
+                .spacing([16.0, 4.0])
+                .show(ui, |ui| {
+                    kv(ui, "Type", info.fstype.clone().unwrap_or_else(|| "not detected".to_string()));
+                    kv(ui, "Label", info.label.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(ui, "UUID", info.uuid.clone().unwrap_or_else(|| "-".to_string()));
+                    kv(ui, "Mounted", yes_no(info.mounted));
+                    kv(ui, "Read-write mount", yes_no(info.mounted_read_write));
+                    if !info.mountpoints.is_empty() {
+                        kv(ui, "Mountpoints", info.mountpoints.join(", "));
+                    }
+                    if let Some(value) = &info.metadata.created {
+                        kv(ui, "Filesystem created", value.clone());
+                    }
+                    if let Some(value) = &info.metadata.last_checked {
+                        kv(ui, "Last checked", value.clone());
+                    }
+                    if let Some(value) = &info.metadata.last_mounted {
+                        kv(ui, "Last mounted", value.clone());
+                    }
+                    if let Some(value) = info.metadata.mount_count {
+                        kv(ui, "Mount count", value.to_string());
+                    }
+                    if let Some(value) = &info.metadata.state {
+                        kv(ui, "State", value.clone());
+                    }
+                });
+            if let Some(plan) = &info.check {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Read-only check plan").small().color(MUTED));
+                ui.label(RichText::new(plan.command_preview.clone()).monospace());
+                if !plan.available {
+                    ui.label(
+                        RichText::new(format!(
+                            "Tool missing: install {}",
+                            plan.install_hint.as_deref().unwrap_or("the fsck tool")
+                        ))
+                        .color(ORANGE),
+                    );
+                }
+            }
+            if !info.notes.is_empty() {
+                ui.add_space(4.0);
+                for note in &info.notes {
+                    ui.label(RichText::new(format!("• {note}")).small().color(MUTED));
+                }
+            }
+        });
+    }
+
+    fn safety_card(&mut self, ui: &mut egui::Ui, target: &TargetInfo) {
+        card(ui, "Safety", |ui| {
+            ui.label("Raw scans and surveys open the source read-only; no source write is issued.");
+            if target.is_block_device() && !util::is_root() {
+                ui.label(
+                    RichText::new(
+                        "Raw block access needs root. Relaunch with sudo, or use an image file for \
+                         an unprivileged demo.",
+                    )
+                    .color(YELLOW),
+                );
+            }
+            if self.fs_info.as_ref().map(|info| info.mounted).unwrap_or(false) {
+                ui.label(
+                    RichText::new(
+                        "A filesystem on this target is mounted. Unmount it before filesystem \
+                         check or repair.",
+                    )
+                    .color(ORANGE),
+                );
+            }
+            if target.removable {
+                ui.label(
+                    RichText::new(
+                        "Removable media: avoid unplugging during a scan; USB bridges often hide \
+                         SMART telemetry.",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+            }
+        });
+    }
+
+    fn health_tab(&mut self, ui: &mut egui::Ui) {
+        let items = self.health_scan.items.clone();
+        let running = self.health_scan.running;
+        let scan_error = self.health_scan.error.clone();
+        let mut refresh = false;
+        let mut open_target: Option<TargetInfo> = None;
+
+        ui.horizontal(|ui| {
+            ui.heading("Drive health");
+            if ui
+                .add_enabled(!running, egui::Button::new("Re-scan health"))
+                .clicked()
+            {
+                refresh = true;
+            }
+            if running {
+                ui.spinner();
+                ui.label("Reading SMART telemetry...");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !util::is_root() {
+                    ui.label(
+                        RichText::new("SMART needs root for real values")
+                            .small()
+                            .color(YELLOW),
+                    );
+                }
+            });
+        });
+        ui.label(
+            RichText::new(
+                "Health comes from each drive's SMART firmware. HDDs, SSDs and removable \
+                 media are included when the USB/SATA bridge passes SMART through. Usage age \
+                 is power-on time; calendar age is not exposed by SMART.",
+            )
+            .small()
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+
+        if let Some(error) = &scan_error {
+            ui.label(RichText::new(error).color(RED));
+        }
+
+        let count = |grade: HealthGrade| {
+            items
+                .iter()
+                .filter(|item| item.health.grade == grade)
+                .count()
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{} drive(s):", items.len())).strong());
+            for grade in [
+                HealthGrade::Good,
+                HealthGrade::Aging,
+                HealthGrade::Warning,
+                HealthGrade::Critical,
+                HealthGrade::Unknown,
+            ] {
+                ui.label(
+                    RichText::new(format!("{} {}", count(grade), grade.label()))
+                        .strong()
+                        .color(grade_color(grade)),
+                );
+            }
+        });
+        ui.add_space(8.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if items.is_empty() {
+                    ui.label(if running {
+                        "Scanning drives..."
+                    } else {
+                        "No physical drives detected."
+                    });
+                    return;
+                }
+
+                for item in &items {
+                    let target = &item.target;
+                    let color = grade_color(item.health.grade);
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(target.display_name()).size(16.0).strong());
+                            badge(ui, target.media_type(), ACCENT);
+                            if target.removable {
+                                badge(ui, "removable", YELLOW);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(item.health.grade.label())
+                                        .size(18.0)
+                                        .strong()
+                                        .color(color),
+                                );
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} • {}",
+                                target.path.display(),
+                                util::human_bytes(target.size_bytes)
+                            ))
+                            .small()
+                            .color(MUTED),
+                        );
+                        ui.label(item.health.summary.clone());
+
+                        if let Some(score) = item.health.score {
+                            ui.add(
+                                egui::ProgressBar::new(score as f32 / 100.0)
+                                    .desired_width(ui.available_width().min(420.0))
+                                    .fill(color)
+                                    .text(format!("health score {score}/100")),
+                            );
+                        }
+                        ui.add_space(4.0);
+
+                        if item.smart.available {
+                            egui::Grid::new(format!("health_disk_{}", target.name))
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    let usage = item
+                                        .smart
+                                        .power_on_hours
+                                        .map(|hours| {
+                                            format!(
+                                                "{hours} h • {:.2} years of power-on time",
+                                                hours as f64 / 8760.0
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "unknown".to_string());
+                                    kv(ui, "Usage age", usage);
+                                    if let Some(cycles) = item.smart.power_cycles {
+                                        kv(ui, "Power cycles", cycles.to_string());
+                                    }
+                                    if let Some(temp) = item.smart.temperature_c {
+                                        kv(ui, "Temperature", format!("{temp:.0} C"));
+                                    }
+                                    if let Some(value) = item.smart.reallocated_sectors {
+                                        kv(ui, "Reallocated sectors", value.to_string());
+                                    }
+                                    if let Some(value) = item.smart.pending_sectors {
+                                        kv(ui, "Pending sectors", value.to_string());
+                                    }
+                                    if let Some(value) = item.smart.uncorrectable_sectors {
+                                        kv(ui, "Uncorrectable sectors", value.to_string());
+                                    }
+                                    if let Some(value) = item.smart.crc_errors {
+                                        kv(ui, "Interface CRC errors", value.to_string());
+                                    }
+                                    if let Some(value) = item.smart.nvme_percentage_used {
+                                        kv(ui, "NVMe endurance used", format!("{value}%"));
+                                    }
+                                    if let Some(value) = item.smart.total_bytes_written {
+                                        kv(ui, "Total written", util::human_bytes(value));
+                                    }
+                                });
+                            for reason in item.health.reasons.iter().take(4) {
+                                ui.label(
+                                    RichText::new(format!("• {reason}"))
+                                        .small()
+                                        .color(if item.health.grade >= HealthGrade::Warning {
+                                            ORANGE
+                                        } else {
+                                            MUTED
+                                        }),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    item.smart
+                                        .error
+                                        .clone()
+                                        .unwrap_or_else(|| "SMART is unavailable".to_string()),
+                                )
+                                .color(ORANGE),
+                            );
+                            if !util::is_root()
+                                && item
+                                    .smart
+                                    .error
+                                    .as_deref()
+                                    .map(|error| {
+                                        error.to_ascii_lowercase().contains("permission")
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                ui.label(
+                                    RichText::new(
+                                        "Run SectorScope with sudo to read SMART. Image files \
+                                         never expose SMART.",
+                                    )
+                                    .small()
+                                    .color(YELLOW),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Surface scanning and recovery still work; only telemetry is \
+                                     missing.",
+                                )
+                                .small()
+                                .color(MUTED),
+                            );
+                        }
+
+                        if ui.small_button("Open details").clicked() {
+                            open_target = Some(target.clone());
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+
+        if refresh {
+            self.start_health_scan();
+        }
+        if let Some(target) = open_target {
+            self.tab = Tab::Overview;
+            self.select_target(target);
+        }
+    }
+
+    fn scan_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.target.clone() else {
+            self.welcome(ui);
+            return;
+        };
+        let mut start = false;
+        let mut stop = false;
+
+        card(ui, "Read-only surface scan", |ui| {
+            ui.label(
+                "Sequential reads with O_DIRECT when supported. Unreadable sectors are isolated \
+                 down to the logical sector; the grid shows the whole device, not just the current \
+                 read window.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Map tiles");
+                ui.add(egui::Slider::new(&mut self.scan.tiles, 256..=16_384).logarithmic(true));
+                ui.separator();
+                ui.label("Slow threshold");
+                ui.add(
+                    egui::DragValue::new(&mut self.scan.slow_ms)
+                        .range(50..=10_000)
+                        .speed(25.0)
+                        .suffix(" ms"),
+                );
+                ui.checkbox(&mut self.scan.direct, "Direct I/O");
+                ui.checkbox(&mut self.scan.include_smart, "Read SMART after scan");
+                ui.checkbox(&mut self.scan.stop_on_error, "Stop at first error");
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.scan.running,
+                        egui::Button::new(
+                            RichText::new("Start read-only scan").strong().color(Color32::BLACK),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    start = true;
+                }
+                if self.scan.running && ui.button("Stop").clicked() {
+                    stop = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} • {} • {}",
+                        target.path.display(),
+                        util::human_bytes(target.size_bytes),
+                        target.kind.label()
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+            });
+            if target.is_block_device() && !util::is_root() {
+                ui.label(
+                    RichText::new("Raw device scanning needs root; this will open an image file only.")
+                        .color(YELLOW),
+                );
+            }
+            if let Some(error) = &self.scan.error {
+                ui.label(RichText::new(error).color(RED));
+            }
+        });
+
+        if let Some(snapshot) = &self.scan.snapshot {
+            card(ui, "Progress", |ui| {
+                let fraction = (snapshot.percent / 100.0).clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .show_percentage()
+                        .animate(self.scan.running)
+                        .desired_width(ui.available_width())
+                        .fill(ACCENT)
+                        .text(format!("{:.2}%", snapshot.percent)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{} / {}",
+                        util::human_bytes(snapshot.bytes_done),
+                        util::human_bytes(snapshot.total_bytes)
+                    ));
+                    ui.separator();
+                    ui.label(format!("{}", util::human_rate(snapshot.speed_bps)));
+                    ui.separator();
+                    ui.label(format!(
+                        "ETA {}",
+                        snapshot
+                            .eta_seconds
+                            .map(util::format_duration)
+                            .unwrap_or_else(|| "--:--".to_string())
+                    ));
+                    ui.separator();
+                    ui.label(format!("{} error event(s)", snapshot.error_events));
+                    ui.separator();
+                    ui.label(format!("{} slow region(s)", snapshot.slow_ranges));
+                });
+                ui.add_space(8.0);
+                grid::draw(
+                    ui,
+                    &snapshot.tiles,
+                    snapshot.current_tile,
+                    snapshot.tile_size,
+                    self.scan.running,
+                );
+                grid::legend(ui, &snapshot.tiles);
+                ui.label(
+                    RichText::new(format!(
+                        "Each square = {} • current tile {} / {}",
+                        util::human_bytes(snapshot.tile_size),
+                        snapshot.current_tile + 1,
+                        snapshot.tiles.len()
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+                if !snapshot.direct_io {
+                    ui.label(
+                        RichText::new(
+                            "Buffered I/O in use (O_DIRECT unsupported). The OS cache may hide \
+                             marginal sectors.",
+                        )
+                        .small()
+                        .color(YELLOW),
+                    );
+                }
+            });
+        } else {
+            card(ui, "Progress", |ui| {
+                ui.label("No scan running. Start a scan to populate the block map.");
+                ui.label(
+                    RichText::new(
+                        "The bouncing/white square marks the region currently being read.",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+            });
+        }
+
+        if let Some(report) = &self.scan.report {
+            card(ui, "Scan report", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "Read {} in {:.1}s ({}/s)",
+                        util::human_bytes(report.bytes_read),
+                        report.duration_ms as f64 / 1000.0,
+                        util::human_rate(report.throughput_bps)
+                    ));
+                    ui.separator();
+                    ui.label(format!(
+                        "{} unreadable range(s), {}",
+                        report.bad_ranges.len(),
+                        util::human_bytes(report.bad_bytes)
+                    ));
+                    ui.separator();
+                    ui.label(format!("{} slow range(s)", report.slow_ranges.len()));
+                });
+                if let Some(path) = &self.scan.report_path {
+                    ui.label(RichText::new(format!("Report: {}", path.display())).small().color(MUTED));
+                }
+                if let Some(health) = &report.health {
+                    ui.label(format!(
+                        "Health: {} — {}",
+                        health.grade.label(),
+                        health.summary
+                    ));
+                }
+                if !report.bad_ranges.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Unreadable regions").strong());
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for range in report.bad_ranges.iter().take(200) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  +{}",
+                                        util::human_bytes(range.offset),
+                                        util::human_bytes(range.length)
+                                    ))
+                                    .monospace(),
+                                );
+                            }
+                        });
+                }
+                for note in &report.notes {
+                    ui.label(RichText::new(format!("• {note}")).small().color(MUTED));
+                }
+            });
+        }
+
+        if start {
+            self.start_scan();
+        }
+        if stop {
+            self.scan.cancel.store(true, Ordering::SeqCst);
+            self.log("Stop requested; finishing the current I/O chunk.");
+        }
+    }
+
+    fn hex_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.target.clone() else {
+            self.welcome(ui);
+            return;
+        };
+        let mut start = false;
+        let mut new_offset: Option<u64> = None;
+        let mut width_changed = false;
+
+        // Open the first window automatically the first time this target is
+        // shown in the tab; every later read is explicit or page navigation.
+        if self.hex.dump.is_none()
+            && !self.hex.loading
+            && self.hex.rx.is_none()
+            && !self.hex.auto_loaded
+        {
+            start = true;
+        }
+
+        card(ui, "Read-only hex / ASCII reader", |ui| {
+            ui.label(
+                "Shows raw bytes at any offset. Reads are buffered and read-only, so this works \
+                 on image files and raw devices and never changes the source.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Offset");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hex.offset_text)
+                        .desired_width(120.0)
+                        .hint_text("0 or 0x200"),
+                );
+                ui.label("Length");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hex.length_text)
+                        .desired_width(90.0)
+                        .hint_text("512"),
+                );
+                ui.separator();
+                ui.label("Bytes / line");
+                egui::ComboBox::from_id_salt("hex_width")
+                    .selected_text(self.hex.width.to_string())
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for width in [8usize, 16, 24, 32, 48, 64] {
+                            let response =
+                                ui.selectable_value(&mut self.hex.width, width, width.to_string());
+                            if response.changed() {
+                                width_changed = true;
+                            }
+                        }
+                    });
+                ui.checkbox(&mut self.hex.show_ascii, "ASCII gutter");
+            });
+
+            let current_offset = util::parse_size(&self.hex.offset_text).unwrap_or(0);
+            let step = self
+                .hex
+                .dump
+                .as_ref()
+                .map(|dump| dump.requested.max(1))
+                .or_else(|| util::parse_size(&self.hex.length_text).ok())
+                .unwrap_or(hex::DEFAULT_WINDOW)
+                .max(1);
+            let max_offset = target.size_bytes.saturating_sub(1);
+            let next_offset = if target.size_bytes > 0 {
+                current_offset.saturating_add(step).min(max_offset)
+            } else {
+                current_offset.saturating_add(step)
+            };
+            let end_offset = if target.size_bytes > 0 {
+                target.size_bytes.saturating_sub(step)
+            } else {
+                current_offset
+            };
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.hex.loading, egui::Button::new("⏮ Start"))
+                    .clicked()
+                {
+                    new_offset = Some(0);
+                }
+                if ui
+                    .add_enabled(!self.hex.loading, egui::Button::new("◀ Prev"))
+                    .clicked()
+                {
+                    new_offset = Some(current_offset.saturating_sub(step));
+                }
+                if ui
+                    .add_enabled(
+                        !self.hex.loading,
+                        egui::Button::new(
+                            RichText::new("Read window").strong().color(Color32::BLACK),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    start = true;
+                }
+                if ui
+                    .add_enabled(!self.hex.loading, egui::Button::new("Next ▶"))
+                    .clicked()
+                {
+                    new_offset = Some(next_offset);
+                }
+                if ui
+                    .add_enabled(!self.hex.loading, egui::Button::new("End ⏭"))
+                    .clicked()
+                {
+                    new_offset = Some(end_offset);
+                }
+                if self.hex.loading {
+                    ui.spinner();
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} • {} • offset 0x{:x} • window {}",
+                    target.path.display(),
+                    util::human_bytes(target.size_bytes),
+                    current_offset,
+                    util::human_bytes_iec(step)
+                ))
+                .small()
+                .color(MUTED),
+            );
+            if target.is_block_device() && !util::is_root() {
+                ui.label(
+                    RichText::new(
+                        "Raw block-device reads need root. Image files work unprivileged.",
+                    )
+                    .small()
+                    .color(YELLOW),
+                );
+            }
+        });
+
+        if let Some(offset) = new_offset {
+            self.hex.offset_text = offset.to_string();
+            start = true;
+        }
+        if width_changed && self.hex.dump.is_some() {
+            start = true;
+        }
+        if start {
+            self.start_hex_read();
+        }
+
+        if let Some(error) = &self.hex.error {
+            ui.label(RichText::new(error).color(RED));
+        }
+
+        if let Some(dump) = &self.hex.dump {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("offset 0x{:x}", dump.offset));
+                ui.separator();
+                ui.label(format!(
+                    "{} byte(s) of {} requested",
+                    dump.bytes_read, dump.requested
+                ));
+                ui.separator();
+                ui.label(format!("{} byte(s) / line", dump.width));
+                if dump.truncated {
+                    badge(ui, "short window", YELLOW);
+                }
+            });
+            for note in &dump.notes {
+                ui.label(RichText::new(format!("• {note}")).small().color(MUTED));
+            }
+            if let Some(error) = &dump.error {
+                ui.label(
+                    RichText::new(format!(
+                        "Read error after {} byte(s): {error}",
+                        dump.bytes_read
+                    ))
+                    .color(ORANGE),
+                );
+            }
+            draw_hex_view(ui, dump, self.hex.show_ascii);
+        } else if !self.hex.loading {
+            card(ui, "Window", |ui| {
+                ui.label("No window loaded. Press Read window to dump the selected offset.");
+            });
+        }
+    }
+
+    fn recovery_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(_target) = self.target.clone() else {
+            self.welcome(ui);
+            return;
+        };
+        let mut start_survey = false;
+        let mut start_extract = false;
+
+        card(ui, "Recovery survey & extraction", |ui| {
+            ui.label(
+                "Survey scans raw media for file signatures and estimates the destination space \
+                 needed. Extraction writes only to the destination, never to the source.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Destination");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.recovery.destination)
+                        .desired_width(ui.available_width() - 8.0),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("File types:");
+                for kind in FileKind::ALL {
+                    let mut enabled = self.recovery.kinds.contains(&kind);
+                    if ui.checkbox(&mut enabled, kind.label()).changed() {
+                        if enabled {
+                            self.recovery.kinds.push(kind);
+                        } else {
+                            self.recovery.kinds.retain(|selected| *selected != kind);
+                        }
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Minimum file size");
+                ui.add(
+                    egui::DragValue::new(&mut self.recovery.min_size)
+                        .range(0..=1_000_000_000)
+                        .speed(512.0)
+                        .suffix(" B"),
+                );
+                ui.checkbox(
+                    &mut self.recovery.salvage,
+                    "Include truncated/unclosed candidates (salvage)",
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.recovery.running,
+                        egui::Button::new(
+                            RichText::new("Survey recoverable files").strong().color(Color32::BLACK),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    start_survey = true;
+                }
+                let can_extract = !self.recovery.running
+                    && self.recovery.survey.is_some()
+                    && !self.recovery.kinds.is_empty();
+                if ui
+                    .add_enabled(
+                        can_extract,
+                        egui::Button::new("Extract selected files"),
+                    )
+                    .clicked()
+                {
+                    start_extract = true;
+                }
+                if self.recovery.running && ui.button("Stop").clicked() {
+                    self.recovery.cancel.store(true, Ordering::SeqCst);
+                    self.log("Stop requested for recovery operation.");
+                }
+            });
+            if let Some(error) = &self.recovery.error {
+                ui.label(RichText::new(error).color(RED));
+            }
+        });
+
+        if let Some(snapshot) = &self.recovery.snapshot {
+            card(ui, "Progress", |ui| {
+                ui.add(
+                    egui::ProgressBar::new((snapshot.percent / 100.0).clamp(0.0, 1.0))
+                        .show_percentage()
+                        .animate(self.recovery.running)
+                        .desired_width(ui.available_width())
+                        .fill(ACCENT)
+                        .text(format!("{} • {:.2}%", snapshot.phase, snapshot.percent)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{} scanned", util::human_bytes(snapshot.bytes_done)));
+                    ui.separator();
+                    ui.label(format!("{} candidate(s)", snapshot.candidates_found));
+                    ui.separator();
+                    ui.label(format!("{} file(s) written", snapshot.files_written));
+                    ui.separator();
+                    ui.label(util::human_rate(snapshot.speed_bps));
+                });
+            });
+        }
+
+        if let Some(survey) = &self.recovery.survey {
+            let report = &survey.report;
+            card(ui, "Possible recovery by file type", |ui| {
+                egui::Grid::new("recovery_grid")
+                    .num_columns(6)
+                    .striped(true)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        for header in ["TYPE", "FOUND", "COMPLETE", "UNCLOSED", "SIZE", "UNCLOSED SIZE"] {
+                            ui.label(RichText::new(header).small().strong().color(MUTED));
+                        }
+                        ui.end_row();
+                        for stat in &report.per_type {
+                            ui.label(stat.kind.label());
+                            ui.label(stat.candidates.to_string());
+                            ui.label(stat.complete.to_string());
+                            ui.label(stat.unclosed.to_string());
+                            ui.label(util::human_bytes(stat.complete_bytes));
+                            ui.label(util::human_bytes(stat.unclosed_bytes));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+                let selected_payload: u64 = report
+                    .per_type
+                    .iter()
+                    .filter(|stat| self.recovery.kinds.contains(&stat.kind))
+                    .map(|stat| {
+                        stat.complete_bytes
+                            + if self.recovery.salvage {
+                                stat.unclosed_bytes
+                            } else {
+                                0
+                            }
+                    })
+                    .sum();
+                let required = carve::estimate_required(selected_payload);
+                ui.label(format!(
+                    "Selected payload: {} • Required destination space (+5% + 1 MiB): {}",
+                    util::human_bytes(selected_payload),
+                    util::human_bytes(required)
+                ));
+                let free = report.free_bytes;
+                if let Some(free) = free {
+                    if free < required {
+                        ui.label(
+                            RichText::new(format!(
+                                "Insufficient space at destination: {} free, {} short.",
+                                util::human_bytes(free),
+                                util::human_bytes(required.saturating_sub(free))
+                            ))
+                            .color(RED)
+                            .strong(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("Destination free: {}", util::human_bytes(free)))
+                                .color(GREEN),
+                        );
+                    }
+                }
+                if report.unclosed_candidates > 0 {
+                    ui.label(
+                        RichText::new(
+                            "Unclosed candidates are excluded unless salvage mode is enabled. \
+                             Fragmented files may be truncated.",
+                        )
+                        .small()
+                        .color(YELLOW),
+                    );
+                }
+                if let Some(path) = self.recovery.report.as_ref().map(|report| &report.manifest_path) {
+                    ui.label(
+                        RichText::new(format!("Last manifest: {}", path.display()))
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+            });
+        }
+
+        if let Some(recovery) = &self.recovery.report {
+            card(ui, "Recovered files", |ui| {
+                ui.label(format!(
+                    "{} file(s), {} written, {} failure(s).",
+                    recovery.files.len(),
+                    util::human_bytes(recovery.bytes_written),
+                    recovery.failures.len()
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for file in &recovery.files {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  ({}{})",
+                                    file.path.display(),
+                                    util::human_bytes(file.size),
+                                    if file.complete { "" } else { ", truncated" }
+                                ))
+                                .small(),
+                            );
+                        }
+                        for failure in &recovery.failures {
+                            ui.label(
+                                RichText::new(format!(
+                                    "FAILED {} at {}: {}",
+                                    failure.candidate.kind.slug(),
+                                    util::human_bytes(failure.candidate.offset),
+                                    failure.error
+                                ))
+                                .small()
+                                .color(RED),
+                            );
+                        }
+                    });
+                ui.label(
+                    RichText::new(format!("Manifest: {}", recovery.manifest_path.display()))
+                        .small()
+                        .color(MUTED),
+                );
+            });
+        }
+
+        if start_survey {
+            self.start_survey();
+        } else if start_extract {
+            self.start_extract();
+        }
+    }
+
+    fn check_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.target.clone() else {
+            self.welcome(ui);
+            return;
+        };
+        let Some(fs_info) = self.fs_info.clone() else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading filesystem information...");
+            });
+            return;
+        };
+        let mut start_check = false;
+        let mut repair = false;
+        let expected = format!("REPAIR {}", target.path.display());
+
+        card(ui, "Filesystem check / repair", |ui| {
+            ui.label(
+                "Read-only checks are safe and never write metadata. Repair changes the \
+                 filesystem, requires the target to be unmounted, and requires root for raw \
+                 devices. Make a clone/backup first.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.check.use_repair, false, "Read-only check");
+                ui.selectable_value(&mut self.check.use_repair, true, "Repair plan");
+            });
+            ui.label(format!(
+                "Filesystem: {}   •   mounted: {}",
+                fs_info.fstype.as_deref().unwrap_or("unknown"),
+                yes_no(fs_info.mounted)
+            ));
+            if fs_info.mounted {
+                ui.label(
+                    RichText::new(
+                        "Unmount the filesystem before running any check. Mounted filesystems can \
+                         change under fsck and produce false results.",
+                    )
+                    .color(RED),
+                );
+            }
+
+            let plan = if self.check.use_repair {
+                fs_info.repair.as_ref()
+            } else {
+                fs_info.check.as_ref()
+            };
+            match plan {
+                Some(plan) => {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Planned command").small().color(MUTED));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(plan.command_preview.clone()).monospace());
+                        if ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(plan.command_preview.clone());
+                        }
+                    });
+                    if !plan.available {
+                        ui.label(
+                            RichText::new(format!(
+                                "Tool missing: install {}",
+                                plan.install_hint.as_deref().unwrap_or("the required fsck tool")
+                            ))
+                            .color(ORANGE),
+                        );
+                    }
+                    if let Some(warning) = &plan.warning {
+                        ui.label(RichText::new(warning.clone()).color(YELLOW));
+                    }
+                    ui.add_space(4.0);
+                    if self.check.use_repair {
+                        ui.label(
+                            RichText::new(
+                                "DESTRUCTIVE: repair can erase data if the filesystem is damaged \
+                                 or the wrong device is selected.",
+                            )
+                            .strong()
+                            .color(RED),
+                        );
+                        ui.checkbox(
+                            &mut self.check.acknowledge_backup,
+                            "I have a backup or acceptable copy of the data",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Type to confirm:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.check.confirmation)
+                                    .hint_text(expected.clone())
+                                    .desired_width(340.0),
+                            );
+                        });
+                        let enabled = plan.available
+                            && self.check.acknowledge_backup
+                            && self.check.confirmation.trim() == expected
+                            && !fs_info.mounted
+                            && !self.check.running;
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Run repair").fill(RED))
+                            .clicked()
+                        {
+                            start_check = true;
+                            repair = true;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            plan.available && !fs_info.mounted && !self.check.running,
+                            egui::Button::new("Run read-only check").fill(ACCENT),
+                        )
+                        .clicked()
+                    {
+                        start_check = true;
+                    }
+                }
+                None => {
+                    ui.label(
+                        RichText::new(
+                            "No safe automated check/repair plan exists for this filesystem. \
+                             Raw scanning and carving still work.",
+                        )
+                        .color(ORANGE),
+                    );
+                }
+            }
+
+            if let Some(error) = &self.check.error {
+                ui.label(RichText::new(error).color(RED));
+            }
+            if self.check.running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Check tool is running; this can take several minutes...");
+                });
+            }
+        });
+
+        if let Some(outcome) = &self.check.outcome {
+            card(ui, "Check result", |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} • {} ms • exit {:?}",
+                        if outcome.success { "SUCCESS" } else { "ATTENTION" },
+                        outcome.duration_ms,
+                        outcome.exit_code
+                    ))
+                    .strong()
+                    .color(if outcome.success { GREEN } else { RED }),
+                );
+                ui.label(format!("Command: {}", outcome.command));
+                ui.label(format!("Interpretation: {}", outcome.interpretation));
+                if !outcome.stdout.trim().is_empty() {
+                    ui.label(RichText::new("stdout").strong());
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(outcome.stdout.clone()).monospace());
+                        });
+                }
+                if !outcome.stderr.trim().is_empty() {
+                    ui.label(RichText::new("stderr").strong());
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(outcome.stderr.clone()).monospace());
+                        });
+                }
+            });
+        }
+
+        if start_check {
+            self.start_check(repair);
+        }
+    }
+
+    fn log_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Activity log");
+            if ui.button("Clear").clicked() {
+                self.logs.clear();
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for line in &self.logs {
+                    ui.label(RichText::new(line).monospace().small());
+                }
+            });
+    }
+}
+
+impl eframe::App for SectorScopeApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background(ctx);
+        self.top_bar(ctx);
+        self.bottom_bar(ctx);
+        self.left_panel(ctx);
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.target.is_none() {
+                self.welcome(ui);
+                return;
+            }
+            match self.tab {
+                Tab::Overview => self.overview(ui),
+                Tab::Health => self.health_tab(ui),
+                Tab::Scan => self.scan_tab(ui),
+                Tab::Hex => self.hex_tab(ui),
+                Tab::Recover => self.recovery_tab(ui),
+                Tab::Check => self.check_tab(ui),
+                Tab::Log => self.log_tab(ui),
+            }
+        });
+    }
+}
+
+fn configure_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_rgb(16, 19, 25);
+    visuals.window_fill = Color32::from_rgb(22, 26, 34);
+    visuals.extreme_bg_color = Color32::from_rgb(10, 12, 17);
+    visuals.faint_bg_color = Color32::from_rgb(30, 35, 45);
+    visuals.code_bg_color = Color32::from_rgb(12, 15, 20);
+    visuals.selection.bg_fill = Color32::from_rgb(0, 122, 140);
+    visuals.hyperlink_color = ACCENT;
+    visuals.widgets.noninteractive.fg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgb(190, 198, 210));
+    ctx.set_visuals(visuals);
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    ctx.set_style(style);
+}
+
+fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let response = ui.group(|ui| {
+        ui.heading(RichText::new(title).size(16.0).color(ACCENT));
+        ui.add_space(4.0);
+        add(ui)
+    });
+    ui.add_space(8.0);
+    response.inner
+}
+
+fn kv(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
+    ui.label(RichText::new(label).color(MUTED));
+    ui.label(value.into());
+    ui.end_row();
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.label(RichText::new(format!(" {text} ")).small().strong().color(color));
+}
+
+fn yes_no(value: bool) -> String {
+    if value {
+        "yes".to_string()
+    } else {
+        "no".to_string()
+    }
+}
+
+fn truncate(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_string()
+    } else {
+        let mut result: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+        result.push('…');
+        result
+    }
+}
+
+fn grade_color(grade: HealthGrade) -> Color32 {
+    match grade {
+        HealthGrade::Good => GREEN,
+        HealthGrade::Aging => YELLOW,
+        HealthGrade::Warning => ORANGE,
+        HealthGrade::Critical => RED,
+        HealthGrade::Unknown => MUTED,
+    }
+}
+
+fn draw_hex_view(ui: &mut egui::Ui, dump: &HexDump, show_ascii: bool) {
+    let width = dump.width.clamp(1, hex::MAX_WIDTH);
+    let digits = hex_offset_digits(dump.offset + dump.bytes_read);
+    hex_header(ui, width, digits, show_ascii);
+    ui.separator();
+    if dump.rows.is_empty() {
+        ui.label(RichText::new("No bytes at this offset.").color(MUTED));
+        return;
+    }
+
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    egui::ScrollArea::both()
+        .id_salt("hex_rows")
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, dump.rows.len(), |ui, range| {
+            for row in &dump.rows[range] {
+                draw_hex_row(ui, row, width, digits, show_ascii);
+            }
+        });
+}
+
+fn hex_header(ui: &mut egui::Ui, width: usize, digits: usize, show_ascii: bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(
+            RichText::new(format!("{:>digits$}", "offset"))
+                .monospace()
+                .color(MUTED),
+        );
+        ui.label(RichText::new("  ").monospace());
+        for index in 0..width {
+            if width >= 8 && index == width / 2 {
+                ui.label(RichText::new(" ").monospace());
+            }
+            ui.label(
+                RichText::new(format!("{:02x}", index & 0xff))
+                    .monospace()
+                    .color(MUTED),
+            );
+            ui.label(RichText::new(" ").monospace());
+        }
+        if show_ascii {
+            ui.label(RichText::new(" ").monospace());
+            ui.label(RichText::new("ascii").monospace().color(MUTED));
+        }
+    });
+}
+
+fn draw_hex_row(
+    ui: &mut egui::Ui,
+    row: &sectorscope_core::hex::HexRow,
+    width: usize,
+    digits: usize,
+    show_ascii: bool,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(
+            RichText::new(format!("{:0digits$x}", row.offset))
+                .monospace()
+                .color(MUTED),
+        );
+        ui.label(RichText::new("  ").monospace());
+        for index in 0..width {
+            if width >= 8 && index == width / 2 {
+                ui.label(RichText::new(" ").monospace());
+            }
+            match row.bytes.get(index) {
+                Some(byte) => {
+                    ui.label(
+                        RichText::new(format!("{byte:02x}"))
+                            .monospace()
+                            .color(hex_byte_color(*byte)),
+                    );
+                    ui.label(RichText::new(" ").monospace());
+                }
+                None => {
+                    ui.label(RichText::new("   ").monospace());
+                }
+            }
+        }
+        if show_ascii {
+            ui.label(RichText::new(" ").monospace());
+            for byte in &row.bytes {
+                ui.label(
+                    RichText::new(hex::ascii_byte(*byte).to_string())
+                        .monospace()
+                        .color(hex_ascii_color(*byte)),
+                );
+            }
+        }
+    });
+}
+
+fn hex_byte_color(byte: u8) -> Color32 {
+    if byte == 0 {
+        Color32::from_gray(80)
+    } else if hex::is_printable_ascii(byte) {
+        Color32::from_rgb(205, 214, 226)
+    } else if byte < 0x20 || byte == 0x7f {
+        YELLOW
+    } else {
+        ACCENT
+    }
+}
+
+fn hex_ascii_color(byte: u8) -> Color32 {
+    if hex::is_printable_ascii(byte) {
+        Color32::from_rgb(160, 220, 210)
+    } else {
+        Color32::from_gray(95)
+    }
+}
+
+fn hex_offset_digits(max_offset: u64) -> usize {
+    let mut needed = 1;
+    let mut value = max_offset;
+    while value >= 16 {
+        value >>= 4;
+        needed += 1;
+    }
+    needed.max(8)
+}
+
+fn default_recovery_destination() -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join("sectorscope-recovery")
+            .display()
+            .to_string()
+    } else {
+        "sectorscope-recovery".to_string()
+    }
+}
+

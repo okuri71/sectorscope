@@ -1,0 +1,44 @@
+# Requirements → implementation map
+
+The table maps each request in the original brief to the code and docs that
+deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
+**Not feasible** (with the reason and fallback).
+
+| # | Requirement | Status | Where |
+| --- | --- | --- | --- |
+| 1 | GUI application | Done | `crates/gui` (`sectorscope`) |
+| 2 | Show all available device information | Done | `core/device.rs`, `core/smart.rs`, `core/fs.rs`; Overview tab |
+| 3 | Check software/filesystem issues | Done | `core/fs.rs`; Check/repair tab; `sectorscope-cli check` |
+| 4 | Fix software/filesystem issues | Done (gated) | `core/fs.rs::run_check`, `core/safety.rs`; exact confirmation string |
+| 5 | Hard drives and removable media | Done | `lsblk` + sysfs enumerate USB/SD/optical; `removable` flag surfaced |
+| 6 | Age status | Done (usage age) | SMART power-on hours → days/years; calendar age is not exposed by SMART and is reported as unknown |
+| 6a | Health state of every HDD/removable drive at a glance | Done | Background health sweep + **Health** tab, list badges, and `sectorscope-cli health`; see `health.md` |
+| 7 | All possible data | Done (best effort) | Identity, geometry, SMART attributes, filesystem metadata, mount state |
+| 8 | Progress bar with percentage | Done | GUI Progress card; CLI TTY bar + non-TTY percentage |
+| 9 | Grid of coloured squares showing the portion being read/checked | Done | `crates/gui/src/grid.rs`; current tile pulses white/blue |
+| 10 | All filesystems | Partial | Plans for ext2/3/4, FAT, exFAT, NTFS, XFS, Btrfs, F2FS, Minix, HFS+; safe guidance for LUKS/ZFS/RAID/read-only FS/APFS |
+| 11 | Console storage where feasible | Partial | Generic USB mass-storage and optical media are visible as block devices; proprietary console filesystems are documented, not parsed |
+| 12 | Information about needed extra storage for recovery | Done | `carve::estimate_required` = payload + 5% + 1 MiB; shown before extraction |
+| 13 | Check possible recovery by filetype | Done | `carve::survey` per-type table; JPEG/PNG/PDF/ZIP/GIF |
+| 14 | Written in Rust | Done | Workspace is 100% Rust; external fsck/SMART tools are invoked as subprocesses |
+| 15 | Linux | Done | First-class target |
+| 16 | Windows | Roadmap | Core compiles for Windows in principle; device enumeration is Linux-only today. See `platforms.md` |
+| 17 | Apple macOS | Roadmap | Same; APFS is read-only guidance only |
+| 18 | Extra Windows 95 version | Not feasible | Modern Rust requires ≥ Win10-class APIs; fallback documented in `windows95.md` |
+| 19 | Extra macOS Catalina 10.15 version | Roadmap | Needs an older toolchain/`eframe` pin and notarisation; see `catalina.md` |
+| 20 | CLI version for recovery mode | Done | `sectorscope-cli recover … [--extract]` |
+| 21 | Documentation under `project-root`, starting with Linux | Done (location moved) | This `docs/` tree; project at `sectorscope` with a move command in the README |
+| 22 | Recover media attached to another PC on the same network | Yes, with caveats | Read-only NBD over SSH or a full remote image; see `network-recovery.md` |
+| 23 | Inspect raw bytes as hex and ASCII | Done | `core/hex.rs`; **Hex / ASCII** GUI tab; `sectorscope-cli hex` |
+
+## Notes on the honest gaps
+
+- **Calendar age vs usage age.** SMART reports power-on hours, not a
+  manufacture date. SectorScope reports *usage age* precisely and labels
+  *calendar age* as unknown rather than inventing a number.
+- **"All filesystems"** is not a real guarantee anywhere: some filesystems
+  deliberately have no safe fsck (APFS, ZFS, proprietary console stores). The
+  app detects those and explains the correct tool instead of guessing.
+- **Recovery is contiguous carving.** It finds files whose bytes are still
+  adjacent on disk. Fragmented or partially overwritten files may be truncated;
+  this is a property of the method, not a bug.

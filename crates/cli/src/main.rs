@@ -1,0 +1,1206 @@
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use sectorscope_core::carve::{self, FileKind, RecoveryOptions};
+use sectorscope_core::device::{self, TargetInfo};
+use sectorscope_core::fs::{self, RepairAuthority};
+use sectorscope_core::hex::{self, HexDump, HexRequest, HexRow};
+use sectorscope_core::report;
+use sectorscope_core::safety;
+use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
+use sectorscope_core::smart::{self, HealthAssessment, HealthGrade, SmartInfo};
+use sectorscope_core::util;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sectorscope-cli",
+    version,
+    about = "Read-only disk inspection, surface scan, filesystem check and file carving",
+    long_about = "SectorScope CLI. Raw media is opened read-only. Filesystem repair is gated \
+                  behind an exact confirmation string. Run raw-device commands with sudo."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// List disks, partitions and image-capable targets
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show SMART health/age for every physical disk or removable device
+    Health {
+        /// Check only this target instead of every physical drive
+        target: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show all available information for one target
+    Info {
+        target: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        no_smart: bool,
+        #[arg(long)]
+        no_metadata: bool,
+    },
+    /// Read-only hex/ASCII dump of a region
+    Hex {
+        target: String,
+        /// Start offset: decimal, hexadecimal (0x200) or with a size suffix
+        #[arg(long, short = 'o', default_value = "0")]
+        offset: String,
+        /// Bytes to read; capped at 1 MiB
+        #[arg(long, short = 'n', default_value = "512")]
+        length: String,
+        /// Bytes per line (1-64)
+        #[arg(long, short = 'w', default_value_t = 16)]
+        width: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only sequential surface scan with bad-sector isolation
+    Scan {
+        target: String,
+        #[arg(long, default_value = "4MiB")]
+        chunk: String,
+        #[arg(long, default_value_t = 4096)]
+        tiles: usize,
+        #[arg(long, default_value_t = 750)]
+        slow_ms: u64,
+        #[arg(long)]
+        report: Option<PathBuf>,
+        #[arg(long)]
+        resume: Option<PathBuf>,
+        #[arg(long)]
+        no_direct: bool,
+        #[arg(long)]
+        stop_on_error: bool,
+        #[arg(long)]
+        no_smart: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and optionally run a filesystem check/repair
+    Check {
+        target: String,
+        /// Actually execute the read-only check tool
+        #[arg(long)]
+        run: bool,
+        /// Execute the repair plan instead of the read-only plan
+        #[arg(long)]
+        repair: bool,
+        /// Must be exactly "REPAIR <device>" for a repair
+        #[arg(long)]
+        confirm: Option<String>,
+        #[arg(long)]
+        i_have_a_backup: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Survey recoverable files by type and optionally carve them
+    Recover {
+        target: String,
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long, default_value = "jpeg,png,pdf,zip,gif")]
+        types: String,
+        /// Write the files after a successful survey (otherwise survey only)
+        #[arg(long)]
+        extract: bool,
+        #[arg(long, default_value_t = 512)]
+        min_size: u64,
+        #[arg(long)]
+        max_size: Option<u64>,
+        /// Include candidates whose end marker was not found
+        #[arg(long)]
+        salvage_truncated: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run an end-to-end scan and carve test on a temporary image
+    Selftest,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handler_cancel = cancel.clone();
+    let _ = ctrlc::set_handler(move || {
+        if handler_cancel.swap(true, Ordering::SeqCst) {
+            eprintln!("second interrupt: forcing exit");
+            std::process::exit(130);
+        } else {
+            eprintln!("\ninterrupt requested; finishing the current I/O chunk...");
+        }
+    });
+
+    let code = match run(cli, cancel.as_ref()) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
+    match cli.command {
+        Commands::Devices { json } => cmd_devices(json),
+        Commands::Health { target, json } => cmd_health(target.as_deref(), json),
+        Commands::Info {
+            target,
+            json,
+            no_smart,
+            no_metadata,
+        } => cmd_info(&target, json, !no_smart, !no_metadata),
+        Commands::Hex {
+            target,
+            offset,
+            length,
+            width,
+            json,
+        } => cmd_hex(&target, &offset, &length, width, json),
+        Commands::Scan {
+            target,
+            chunk,
+            tiles,
+            slow_ms,
+            report,
+            resume,
+            no_direct,
+            stop_on_error,
+            no_smart,
+            json,
+        } => cmd_scan(
+            &target,
+            &chunk,
+            tiles,
+            slow_ms,
+            report,
+            resume,
+            !no_direct,
+            stop_on_error,
+            !no_smart,
+            json,
+            cancel,
+        ),
+        Commands::Check {
+            target,
+            run,
+            repair,
+            confirm,
+            i_have_a_backup,
+            json,
+        } => cmd_check(&target, run, repair, confirm, i_have_a_backup, json),
+        Commands::Recover {
+            target,
+            dest,
+            types,
+            extract,
+            min_size,
+            max_size,
+            salvage_truncated,
+            json,
+        } => cmd_recover(
+            &target,
+            &dest,
+            &types,
+            extract,
+            min_size,
+            max_size,
+            salvage_truncated,
+            json,
+            cancel,
+        ),
+        Commands::Selftest => cmd_selftest(cancel),
+    }
+}
+
+fn cmd_devices(json: bool) -> Result<i32> {
+    let targets = device::list_targets().context("enumerating block devices")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&targets)?);
+        return Ok(0);
+    }
+    if targets.is_empty() {
+        println!("No block devices found.");
+        return Ok(1);
+    }
+    println!(
+        "{:<12} {:<10} {:>10}  {:<10} {:<20} {}",
+        "NAME", "TYPE", "SIZE", "FS", "MOUNT", "MODEL"
+    );
+    for target in &targets {
+        println!(
+            "{:<12} {:<10} {:>10}  {:<10} {:<20} {}",
+            target.name,
+            target.kind.label(),
+            util::human_bytes(target.size_bytes),
+            target.filesystem.as_deref().unwrap_or("-"),
+            target
+                .mountpoints
+                .first()
+                .map(String::as_str)
+                .unwrap_or("-"),
+            target.model.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_health(target_path: Option<&str>, json: bool) -> Result<i32> {
+    let targets = match target_path {
+        Some(path) => vec![inspect(path)?],
+        None => device::physical_targets().context("enumerating physical drives")?,
+    };
+    if targets.is_empty() {
+        if json {
+            println!("[]");
+        } else {
+            println!("No physical drives found.");
+        }
+        return Ok(1);
+    }
+
+    let mut entries = Vec::new();
+    for target in &targets {
+        let smart_info = smart::read_smart(target);
+        let health = smart::assess(&smart_info, target.rotational);
+        entries.push((target, smart_info, health));
+    }
+
+    if json {
+        let value: Vec<_> = entries
+            .iter()
+            .map(|(target, smart_info, health)| {
+                serde_json::json!({
+                    "target": target,
+                    "smart": smart_info,
+                    "health": health,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        if !util::is_root() {
+            println!(
+                "Note: SMART usually needs root on Linux. Re-run with sudo for real telemetry.\n"
+            );
+        }
+        println!(
+            "{:<8} {:<22} {:<9} {:>5} {:>9} {:>6}  {}",
+            "NAME", "MEDIA", "GRADE", "SCORE", "USAGE", "TEMP", "SUMMARY"
+        );
+        for (target, smart_info, health) in &entries {
+            let usage = smart_info
+                .power_on_hours
+                .map(|hours| format!("{:.1}y", hours as f64 / 8760.0))
+                .unwrap_or_else(|| "-".to_string());
+            let temp = smart_info
+                .temperature_c
+                .map(|value| format!("{value:.0}C"))
+                .unwrap_or_else(|| "-".to_string());
+            let score = health
+                .score
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let media = target.media_type().to_string();
+            println!(
+                "{:<8} {:<22} {:<9} {:>5} {:>9} {:>6}  {}",
+                target.name,
+                truncate(&media, 22),
+                health.grade.label(),
+                score,
+                usage,
+                temp,
+                health.summary
+            );
+        }
+
+        let mut details = false;
+        for (target, smart_info, health) in &entries {
+            if !smart_info.available {
+                details = true;
+                println!(
+                    "\n{}: SMART unavailable - {}",
+                    target.name,
+                    smart_info.error.as_deref().unwrap_or("unknown reason")
+                );
+            } else if health.grade >= HealthGrade::Warning {
+                details = true;
+                println!("\n{}:", target.name);
+                for reason in &health.reasons {
+                    println!("  - {reason}");
+                }
+            }
+        }
+        if details {
+            println!();
+        }
+        println!("Usage age is power-on time reported by SMART; calendar age is not exposed.");
+    }
+
+    let any_attention = entries
+        .iter()
+        .any(|(_, _, health)| health.grade >= HealthGrade::Warning);
+    Ok(if any_attention { 1 } else { 0 })
+}
+
+fn truncate(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_string()
+    } else {
+        let mut result: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+        result.push('…');
+        result
+    }
+}
+
+fn cmd_info(target_path: &str, json: bool, read_smart: bool, metadata: bool) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let smart_info = if read_smart {
+        Some(smart::read_smart(&target))
+    } else {
+        None
+    };
+    let health = smart_info
+        .as_ref()
+        .map(|info| smart::assess(info, target.rotational));
+    let fs_info = fs::inspect_fs(&target, metadata);
+
+    if json {
+        let value = serde_json::json!({
+            "target": target,
+            "smart": smart_info,
+            "health": health,
+            "filesystem": fs_info,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(0);
+    }
+
+    print_target(&target);
+    if let Some(info) = &smart_info {
+        print_smart(info, health.as_ref());
+    }
+    print_fs(&fs_info);
+    Ok(0)
+}
+
+fn cmd_hex(
+    target_path: &str,
+    offset_text: &str,
+    length_text: &str,
+    width: usize,
+    json: bool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let offset = util::parse_size(offset_text).map_err(|error| anyhow::anyhow!(error))?;
+    let length = util::parse_size(length_text).map_err(|error| anyhow::anyhow!(error))?;
+    if length == 0 {
+        bail!("length must be greater than zero");
+    }
+
+    let request = HexRequest {
+        offset,
+        length,
+        width,
+    };
+    let dump = hex::read(&target, &request)
+        .with_context(|| format!("reading {}", target.path.display()))?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&dump)?);
+    } else {
+        print_hex_dump(&dump);
+    }
+
+    Ok(if dump.error.is_some() { 1 } else { 0 })
+}
+
+fn print_hex_dump(dump: &HexDump) {
+    let digits = hex_offset_digits(dump.offset + dump.bytes_read);
+    for row in &dump.rows {
+        println!("{}", format_hex_row(row, dump.width, digits));
+    }
+    for note in &dump.notes {
+        eprintln!("note: {note}");
+    }
+    if let Some(error) = &dump.error {
+        eprintln!(
+            "read error after {} byte(s): {error}",
+            dump.bytes_read
+        );
+    } else if dump.truncated {
+        eprintln!(
+            "note: short window: {} of {} byte(s) available",
+            dump.bytes_read, dump.requested
+        );
+    }
+}
+
+fn format_hex_row(row: &HexRow, width: usize, offset_digits: usize) -> String {
+    let mut text = format!("{:0offset_digits$x}  ", row.offset);
+    for index in 0..width {
+        if width >= 8 && index == width / 2 {
+            text.push(' ');
+        }
+        match row.bytes.get(index) {
+            Some(byte) => text.push_str(&format!("{byte:02x} ")),
+            None => text.push_str("   "),
+        }
+    }
+    text.push(' ');
+    text.push_str(&row.ascii);
+    text
+}
+
+fn hex_offset_digits(max_offset: u64) -> usize {
+    let mut needed = 1;
+    let mut value = max_offset;
+    while value >= 16 {
+        value >>= 4;
+        needed += 1;
+    }
+    needed.max(8)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_scan(
+    target_path: &str,
+    chunk: &str,
+    tiles: usize,
+    slow_ms: u64,
+    report_path: Option<PathBuf>,
+    resume_path: Option<PathBuf>,
+    direct: bool,
+    stop_on_error: bool,
+    include_smart: bool,
+    json: bool,
+    cancel: &AtomicBool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    safety::require_source_access(&target).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let chunk_size = parse_size(chunk)?;
+    let options = ScanOptions {
+        chunk_size,
+        tiles,
+        slow_threshold_ms: slow_ms,
+        max_retries: 1,
+        stop_on_error,
+        direct_io: direct,
+        include_smart,
+    };
+    let resume = match resume_path {
+        Some(path) => Some(report::load_json::<ScanReport>(&path).with_context(|| {
+            format!("loading resume report {}", path.display())
+        })?),
+        None => None,
+    };
+    let report_path = report_path.unwrap_or_else(|| {
+        report::default_report_path("scan", &target.name)
+    });
+
+    let mut progress = Progress::new(json);
+    let result = scan::scan(&target, &options, resume.as_ref(), cancel, |snapshot| {
+        progress.scan(snapshot);
+    });
+    progress.finish();
+
+    let scan_report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            return Err(anyhow::anyhow!("scan failed: {error}"));
+        }
+    };
+    report::write_json(&report_path, &scan_report)
+        .with_context(|| format!("writing report {}", report_path.display()))?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&scan_report)?);
+    } else {
+        print_scan_summary(&scan_report, &report_path);
+    }
+
+    if scan_report.cancelled {
+        Ok(130)
+    } else if scan_report.error_events > 0 || scan_report.bad_bytes > 0 {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
+}
+
+fn cmd_check(
+    target_path: &str,
+    run: bool,
+    repair: bool,
+    confirm: Option<String>,
+    i_have_a_backup: bool,
+    json: bool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let fs_info = fs::inspect_fs(&target, true);
+
+    if !json {
+        print_fs(&fs_info);
+    }
+
+    if !run {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&fs_info)?);
+        } else {
+            println!("\nDry-run only. Add --run to execute the read-only check.");
+            if repair {
+                println!("For repair: --run --repair --i-have-a-backup --confirm 'REPAIR {}'", target.path.display());
+            }
+        }
+        return Ok(0);
+    }
+
+    let plan = if repair {
+        fs_info.repair.as_ref()
+    } else {
+        fs_info.check.as_ref()
+    }
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "no {} plan for filesystem {}",
+            if repair { "repair" } else { "read-only check" },
+            fs_info.fstype.as_deref().unwrap_or("unknown")
+        )
+    })?;
+
+    let authority = if repair {
+        Some(RepairAuthority {
+            confirmation: confirm.unwrap_or_default(),
+            acknowledge_backup: i_have_a_backup,
+        })
+    } else {
+        None
+    };
+
+    let outcome = fs::run_check(&target, plan, repair, authority.as_ref())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    if json {
+        let value = serde_json::json!({
+            "filesystem": fs_info,
+            "outcome": outcome,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("\nCommand: {}", outcome.command);
+        println!(
+            "Result: {} ({}) in {} ms",
+            if outcome.success {
+                "OK"
+            } else {
+                "FAILED / NEEDS ATTENTION"
+            },
+            outcome.interpretation,
+            outcome.duration_ms
+        );
+        if !outcome.stdout.trim().is_empty() {
+            println!("\n--- stdout ---\n{}", outcome.stdout.trim_end());
+        }
+        if !outcome.stderr.trim().is_empty() {
+            println!("\n--- stderr ---\n{}", outcome.stderr.trim_end());
+        }
+    }
+
+    Ok(if outcome.success { 0 } else { 1 })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_recover(
+    target_path: &str,
+    destination: &Path,
+    types: &str,
+    do_extract: bool,
+    min_size: u64,
+    max_size: Option<u64>,
+    salvage_truncated: bool,
+    json: bool,
+    cancel: &AtomicBool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    safety::require_source_access(&target).map_err(|error| anyhow::anyhow!("{error}"))?;
+    std::fs::create_dir_all(destination)
+        .with_context(|| format!("creating destination {}", destination.display()))?;
+    let kinds = FileKind::parse_list(types).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut options = RecoveryOptions::new(kinds, destination.to_path_buf());
+    options.min_size = min_size;
+    options.max_size_override = max_size;
+    options.salvage_truncated = salvage_truncated;
+
+    let mut progress = Progress::new(json);
+    let survey = carve::survey(&target, &options, cancel, |snapshot| {
+        progress.recovery(snapshot);
+    })?;
+    progress.finish();
+
+    if !json {
+        print_survey(&survey.report);
+    }
+
+    if !do_extract {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&survey.report)?);
+        } else {
+            println!("\nSurvey only. Add --extract to write the recoverable files.");
+        }
+        return Ok(0);
+    }
+
+    let mut progress = Progress::new(json);
+    let recovery_report = carve::extract(&target, &survey.candidates, &options, cancel, |snapshot| {
+        progress.recovery(snapshot);
+    })?;
+    progress.finish();
+
+    if json {
+        let value = serde_json::json!({
+            "survey": survey.report,
+            "recovery": recovery_report,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!(
+            "\nRecovered {} file(s), {} written. {} failure(s).",
+            recovery_report.files.len(),
+            util::human_bytes(recovery_report.bytes_written),
+            recovery_report.failures.len()
+        );
+        for file in recovery_report.files.iter().take(20) {
+            println!(
+                "  {}  {:>10}  {}",
+                file.path.display(),
+                util::human_bytes(file.size),
+                if file.complete { "" } else { "(truncated)" }
+            );
+        }
+        if recovery_report.files.len() > 20 {
+            println!("  ... and {} more", recovery_report.files.len() - 20);
+        }
+        for failure in recovery_report.failures.iter().take(10) {
+            println!(
+                "  FAILED {} at {}: {}",
+                failure.candidate.kind.slug(),
+                util::human_bytes(failure.candidate.offset),
+                failure.error
+            );
+        }
+        println!("Manifest: {}", recovery_report.manifest_path.display());
+    }
+
+    Ok(if recovery_report.failures.is_empty() {
+        0
+    } else {
+        1
+    })
+}
+
+fn cmd_selftest(cancel: &AtomicBool) -> Result<i32> {
+    let dir = std::env::temp_dir().join(format!("sectorscope-selftest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let source_path = dir.join("selftest.img");
+    let mut source = std::fs::File::create(&source_path)?;
+    use std::io::Write as _;
+    source.write_all(&vec![0u8; 4096])?;
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1A\n");
+    png.extend_from_slice(&[0, 0, 0, 13]);
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&[0; 13]);
+    png.extend_from_slice(&vec![0u8; 600]);
+    png.extend_from_slice(b"\x00\x00\x00\x00IEND\xAE\x42\x60\x82");
+    source.write_all(&png)?;
+    source.write_all(&vec![0u8; 4096])?;
+    source.flush()?;
+    drop(source);
+
+    let target = device::inspect_target(&source_path)?;
+    println!("Selftest image: {} ({})", source_path.display(), util::human_bytes(target.size_bytes));
+
+    let scan_options = ScanOptions {
+        chunk_size: 64 * 1024,
+        tiles: 64,
+        slow_threshold_ms: 1000,
+        max_retries: 0,
+        stop_on_error: false,
+        direct_io: false,
+        include_smart: false,
+    };
+    let scan_report = scan::scan(&target, &scan_options, None, cancel, |_| {})?;
+    if !scan_report.completed || scan_report.error_events != 0 {
+        bail!("scan selftest failed");
+    }
+    println!(
+        "Scan OK: {} read, {} errors",
+        util::human_bytes(scan_report.bytes_read),
+        scan_report.error_events
+    );
+
+    let dest = dir.join("recovered");
+    std::fs::create_dir_all(&dest)?;
+    let options = RecoveryOptions::new(vec![FileKind::Png], dest.clone());
+    let survey = carve::survey(&target, &options, cancel, |_| {})?;
+    if survey.report.complete_candidates != 1 {
+        bail!(
+            "carve selftest expected 1 PNG candidate, found {}",
+            survey.report.complete_candidates
+        );
+    }
+    println!(
+        "Survey OK: {} complete candidate(s), estimated payload {}",
+        survey.report.complete_candidates,
+        util::human_bytes(survey.report.complete_bytes)
+    );
+
+    let recovery = carve::extract(&target, &survey.candidates, &options, cancel, |_| {})?;
+    if recovery.files.len() != 1 || !recovery.files[0].path.exists() {
+        bail!("extract selftest failed");
+    }
+    println!(
+        "Extract OK: {} ({}), manifest {}",
+        recovery.files[0].path.display(),
+        util::human_bytes(recovery.files[0].size),
+        recovery.manifest_path.display()
+    );
+    println!("Selftest passed.");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(0)
+}
+
+fn inspect(path: &str) -> Result<TargetInfo> {
+    device::inspect_target(Path::new(path)).with_context(|| format!("inspecting {path}"))
+}
+
+fn print_target(target: &TargetInfo) {
+    println!("Target");
+    println!("  Path:            {}", target.path.display());
+    println!("  Type:            {}", target.kind.label());
+    println!(
+        "  Size:            {} ({} bytes)",
+        util::human_bytes(target.size_bytes),
+        target.size_bytes
+    );
+    println!("  Model:           {}", target.model.as_deref().unwrap_or("-"));
+    println!("  Vendor:          {}", target.vendor.as_deref().unwrap_or("-"));
+    println!("  Serial:          {}", target.serial.as_deref().unwrap_or("-"));
+    println!("  Firmware:        {}", target.firmware.as_deref().unwrap_or("-"));
+    println!("  Transport:       {}", target.transport.as_deref().unwrap_or("-"));
+    println!(
+        "  Media:           {} / removable={}",
+        target.media_type(),
+        target.removable
+    );
+    println!(
+        "  Sector size:     logical={} physical={}",
+        target.logical_sector_size,
+        target
+            .physical_sector_size
+            .map(|size| size.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    );
+    println!("  Read-only flag:  {}", target.read_only);
+    println!(
+        "  Filesystem:      {}",
+        target.filesystem.as_deref().unwrap_or("-")
+    );
+    println!("  Label:           {}", target.label.as_deref().unwrap_or("-"));
+    println!("  UUID:            {}", target.uuid.as_deref().unwrap_or("-"));
+    println!(
+        "  Mountpoints:     {}",
+        if target.mountpoints.is_empty() {
+            "-".to_string()
+        } else {
+            target.mountpoints.join(", ")
+        }
+    );
+    println!("  Parent disk:     {}", target.parent.as_deref().unwrap_or("-"));
+    println!(
+        "  Partition table: {}",
+        target.partition_table.as_deref().unwrap_or("-")
+    );
+}
+
+fn print_smart(info: &SmartInfo, health: Option<&HealthAssessment>) {
+    println!("\nSMART / health");
+    if !info.available {
+        println!(
+            "  Unavailable: {}",
+            info.error.as_deref().unwrap_or("unknown reason")
+        );
+        return;
+    }
+    if let Some(health) = health {
+        println!(
+            "  Grade:           {} (score {})",
+            paint_grade(health.grade),
+            health
+                .score
+                .map(|score| score.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        );
+        println!("  Summary:         {}", health.summary);
+    }
+    println!(
+        "  Overall status:  {}",
+        match info.smart_passed {
+            Some(true) => "PASSED",
+            Some(false) => "FAILED",
+            None => "unknown",
+        }
+    );
+    if let Some(hours) = info.power_on_hours {
+        println!(
+            "  Power-on time:   {} h ({:.1} days / {:.2} years of use)",
+            hours,
+            hours as f64 / 24.0,
+            hours as f64 / 8760.0
+        );
+    }
+    if let Some(cycles) = info.power_cycles {
+        println!("  Power cycles:    {cycles}");
+    }
+    if let Some(temp) = info.temperature_c {
+        println!("  Temperature:     {temp:.0} C");
+    }
+    for (label, value) in [
+        ("Reallocated", info.reallocated_sectors),
+        ("Pending", info.pending_sectors),
+        ("Uncorrectable", info.uncorrectable_sectors),
+        ("CRC errors", info.crc_errors),
+    ] {
+        if let Some(value) = value {
+            println!("  {label:<16} {value}");
+        }
+    }
+    if let Some(used) = info.nvme_percentage_used {
+        println!("  NVMe wear used:  {used}%");
+    }
+    if let Some(written) = info.total_bytes_written {
+        println!("  Total written:   {}", util::human_bytes(written));
+    }
+    if let Some(health) = health {
+        println!("  Age note:        {}", health.calendar_age_note);
+        if !health.reasons.is_empty() {
+            println!("  Findings:");
+            for reason in &health.reasons {
+                println!("    - {reason}");
+            }
+        }
+    }
+    for note in &info.notes {
+        println!("  Note:            {note}");
+    }
+}
+
+fn print_fs(info: &fs::FsInfo) {
+    println!("\nFilesystem");
+    println!(
+        "  Type:            {}",
+        info.fstype.as_deref().unwrap_or("not detected")
+    );
+    println!("  Label:           {}", info.label.as_deref().unwrap_or("-"));
+    println!("  UUID:            {}", info.uuid.as_deref().unwrap_or("-"));
+    println!(
+        "  Mounted:         {}{}",
+        info.mounted,
+        if info.mounted_read_write {
+            " (read-write)"
+        } else {
+            ""
+        }
+    );
+    if !info.mountpoints.is_empty() {
+        println!("  Mountpoints:     {}", info.mountpoints.join(", "));
+    }
+    if let Some(created) = &info.metadata.created {
+        println!("  Created:         {created}");
+    }
+    if let Some(checked) = &info.metadata.last_checked {
+        println!("  Last checked:    {checked}");
+    }
+    if let Some(mounted) = &info.metadata.last_mounted {
+        println!("  Last mounted:    {mounted}");
+    }
+    if let Some(count) = info.metadata.mount_count {
+        println!("  Mount count:     {count}");
+    }
+    if let Some(state) = &info.metadata.state {
+        println!("  State:           {state}");
+    }
+    for (key, value) in &info.metadata.details {
+        println!("  {key:<16} {value}");
+    }
+    if let Some(plan) = &info.check {
+        println!("\n  Read-only check: {}", plan.command_preview);
+        if !plan.available {
+            println!(
+                "    Tool missing:  install {}",
+                plan.install_hint.as_deref().unwrap_or("the required fsck tool")
+            );
+        }
+        if let Some(warning) = &plan.warning {
+            println!("    Note:          {warning}");
+        }
+    } else {
+        println!("\n  Read-only check: no safe automated check available for this filesystem");
+    }
+    if let Some(plan) = &info.repair {
+        println!("  Repair:          {}", plan.command_preview);
+        if let Some(warning) = &plan.warning {
+            println!("    Warning:       {warning}");
+        }
+    }
+    if !info.notes.is_empty() {
+        println!("\n  Notes:");
+        for note in &info.notes {
+            println!("    - {note}");
+        }
+    }
+}
+
+fn print_scan_summary(report: &ScanReport, report_path: &Path) {
+    println!("\nScan");
+    println!(
+        "  Progress:        {:.2}% ({}/{})",
+        if report.total_bytes > 0 {
+            report.bytes_read as f64 / report.total_bytes as f64 * 100.0
+        } else {
+            0.0
+        },
+        util::human_bytes(report.bytes_read),
+        util::human_bytes(report.total_bytes)
+    );
+    println!(
+        "  Duration:        {:.1}s ({})",
+        report.duration_ms as f64 / 1000.0,
+        util::human_rate(report.throughput_bps)
+    );
+    println!(
+        "  Unreadable:      {} range(s), {} ({} error event(s))",
+        report.bad_ranges.len(),
+        util::human_bytes(report.bad_bytes),
+        report.error_events
+    );
+    println!("  Slow regions:    {}", report.slow_ranges.len());
+    println!("  Completed:       {}", report.completed);
+    println!("  Direct I/O:      {}", report.direct_io_used);
+    if let Some(health) = &report.health {
+        println!(
+            "  Health:          {} ({})",
+            paint_grade(health.grade),
+            health.summary
+        );
+    }
+    if !report.notes.is_empty() {
+        println!("  Notes:");
+        for note in &report.notes {
+            println!("    - {note}");
+        }
+    }
+    println!("  Report:          {}", report_path.display());
+}
+
+fn print_survey(report: &carve::SurveyReport) {
+    println!("\nRecovery survey (read-only)");
+    println!(
+        "  Target:          {} ({})",
+        report.target.path.display(),
+        util::human_bytes(report.target.size_bytes)
+    );
+    println!(
+        "  Scanned:         {} in {:.1}s",
+        util::human_bytes(report.bytes_scanned),
+        report.duration_ms as f64 / 1000.0
+    );
+    println!(
+        "\n  {:<18} {:>10} {:>10} {:>10} {:>12} {:>12}",
+        "TYPE", "FOUND", "COMPLETE", "UNCLOSED", "SIZE", "UNCLOSED"
+    );
+    for stat in &report.per_type {
+        println!(
+            "  {:<18} {:>10} {:>10} {:>10} {:>12} {:>12}",
+            stat.kind.label(),
+            stat.candidates,
+            stat.complete,
+            stat.unclosed,
+            util::human_bytes(stat.complete_bytes),
+            util::human_bytes(stat.unclosed_bytes)
+        );
+    }
+    println!(
+        "\n  Complete payload:              {}",
+        util::human_bytes(report.complete_bytes)
+    );
+    println!(
+        "  Required space (complete+5%):  {}",
+        util::human_bytes(report.required_bytes)
+    );
+    println!(
+        "  If salvaging truncated files:  {}",
+        util::human_bytes(report.required_with_truncated_bytes)
+    );
+    println!(
+        "  Free at destination:           {}",
+        report
+            .free_bytes
+            .map(util::human_bytes)
+            .unwrap_or_else(|| "unknown".to_string())
+    );
+    if let Some(free) = report.free_bytes {
+        if free < report.required_bytes {
+            println!(
+                "  SHORTFALL:                     {}",
+                util::human_bytes(report.required_bytes - free)
+            );
+        }
+    }
+    if !report.notes.is_empty() {
+        println!("\n  Notes:");
+        for note in &report.notes {
+            println!("    - {note}");
+        }
+    }
+}
+
+fn parse_size(text: &str) -> Result<u64> {
+    util::parse_size(text).map_err(|error| anyhow::anyhow!(error))
+}
+
+fn paint_grade(grade: HealthGrade) -> String {
+    let text = grade.label();
+    if !std::io::stderr().is_terminal() {
+        return text.to_string();
+    }
+    let color = match grade {
+        HealthGrade::Good => "\x1b[32m",
+        HealthGrade::Aging => "\x1b[33m",
+        HealthGrade::Warning => "\x1b[35m",
+        HealthGrade::Critical => "\x1b[31m",
+        HealthGrade::Unknown => "\x1b[90m",
+    };
+    format!("{color}{text}\x1b[0m")
+}
+
+struct Progress {
+    tty: bool,
+    json: bool,
+    last: Instant,
+    started: Instant,
+}
+
+impl Progress {
+    fn new(json: bool) -> Self {
+        Self {
+            tty: std::io::stderr().is_terminal(),
+            json,
+            last: Instant::now() - Duration::from_secs(10),
+            started: Instant::now(),
+        }
+    }
+
+    fn scan(&mut self, snapshot: &ScanSnapshot) {
+        if self.json {
+            return;
+        }
+        if !snapshot.finished
+            && self.last.elapsed() < Duration::from_millis(if self.tty { 60 } else { 1500 })
+        {
+            return;
+        }
+        let percent = snapshot.percent.clamp(0.0, 100.0);
+        if self.tty {
+            let width = 32usize;
+            let filled = ((percent / 100.0) * width as f32).round() as usize;
+            let bar = format!(
+                "{}{}",
+                "#".repeat(filled.min(width)),
+                "-".repeat(width.saturating_sub(filled))
+            );
+            let eta = snapshot
+                .eta_seconds
+                .map(util::format_duration)
+                .unwrap_or_else(|| "--:--".to_string());
+            eprint!(
+                "\r[{bar}] {percent:6.2}%  {}  {}/s  ETA {eta}  bad {}  slow {}",
+                util::human_bytes(snapshot.bytes_done),
+                util::human_bytes(snapshot.speed_bps.max(0.0) as u64),
+                snapshot.error_events,
+                snapshot.slow_ranges
+            );
+        } else {
+            eprintln!(
+                "{percent:6.2}%  {} / {}  {}/s  ETA {}  bad {}  slow {}",
+                util::human_bytes(snapshot.bytes_done),
+                util::human_bytes(snapshot.total_bytes),
+                util::human_bytes(snapshot.speed_bps.max(0.0) as u64),
+                snapshot
+                    .eta_seconds
+                    .map(util::format_duration)
+                    .unwrap_or_else(|| "--:--".to_string()),
+                snapshot.error_events,
+                snapshot.slow_ranges
+            );
+        }
+        let _ = std::io::stderr().flush();
+        self.last = Instant::now();
+    }
+
+    fn recovery(&mut self, snapshot: &carve::RecoverySnapshot) {
+        if self.json {
+            return;
+        }
+        if !snapshot.finished
+            && self.last.elapsed() < Duration::from_millis(if self.tty { 80 } else { 1500 })
+        {
+            return;
+        }
+        let percent = snapshot.percent.clamp(0.0, 100.0);
+        if self.tty {
+            let width = 32usize;
+            let filled = ((percent / 100.0) * width as f32).round() as usize;
+            let bar = format!(
+                "{}{}",
+                "#".repeat(filled.min(width)),
+                "-".repeat(width.saturating_sub(filled))
+            );
+            eprint!(
+                "\r[{bar}] {percent:6.2}%  {}  {}  {} candidate(s)  {} file(s)",
+                snapshot.phase,
+                util::human_bytes(snapshot.bytes_done),
+                snapshot.candidates_found,
+                snapshot.files_written
+            );
+        } else {
+            eprintln!(
+                "{}: {percent:6.2}%  {} candidate(s)  {} file(s)",
+                snapshot.phase, snapshot.candidates_found, snapshot.files_written
+            );
+        }
+        let _ = std::io::stderr().flush();
+        self.last = Instant::now();
+    }
+
+    fn finish(&mut self) {
+        if !self.json && self.tty {
+            eprintln!();
+        }
+        self.started = Instant::now();
+    }
+}

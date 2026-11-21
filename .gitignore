@@ -1,0 +1,20 @@
+# Rust build artefacts
+/target/
+**/*.rs.bk
+
+# Reports and recovery output
+*.json.tmp-*
+sectorscope-recovery/
+recovered/
+*.img
+*.dd
+*.map
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Local scratch
+/tmp/

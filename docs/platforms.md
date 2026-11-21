@@ -1,0 +1,85 @@
+# Platform support
+
+SectorScope is designed cross-platform but implemented Linux-first. This table
+is the honest status, not a marketing claim.
+
+| Capability | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Build the workspace | **Yes** | Core/CLI likely; GUI untested | Core/CLI likely; GUI untested |
+| Device enumeration | **Yes** (`lsblk` + sysfs) | Planned (SetupAPI/`IOCTL_DISK_*`) | Planned (`diskutil`/`IOKit`) |
+| Raw read access | **Yes** (`/dev/sdX`) | Planned (`\\.\PhysicalDriveN`) | Planned (`/dev/rdiskN`) |
+| SMART | **Yes** (`smartctl`) | Planned (`smartctl`) | Planned (`smartctl`) |
+| Filesystem metadata | **Yes** (ext/NTFS) | Planned | Planned |
+| Read-only check | **Yes** | Planned (`chkdsk /scan` read-only mode) | Planned (`fsck -n`) |
+| Repair | **Yes** (gated) | Planned (`chkdsk /f`, gated) | Planned (`fsck -y`, gated) |
+| Surface scan | **Yes** | Planned | Planned |
+| Carving | **Yes** | Portable core, needs raw I/O shim | Portable core, needs raw I/O shim |
+| GUI | **Yes** (X11/Wayland) | `eframe` supports it; untested | `eframe` supports it; untested |
+
+## What is already portable
+
+The following are OS-independent and would run unchanged once raw I/O and
+enumeration exist for a platform:
+
+- `carve.rs` — signature survey/extraction over any `Read + Seek`-style source.
+- `scan.rs` — the scan loop, error isolation, tiles and reports.
+- `smart.rs` — parses `smartctl` JSON, which is identical on all platforms.
+- `report.rs` — paths adapt to `APPDATA`/`Library/Application Support`/XDG.
+- `safety.rs` — confirmation and space logic.
+
+The platform-specific seam is small and deliberate: `device.rs` (how to list
+devices and open them) plus the path used for `related_mounts`.
+
+## Platform-specific notes
+
+### Linux
+
+The reference implementation. Uses `lsblk --json --bytes`, `/sys/class/block`
+for geometry and model data, `/proc/self/mounts` for mount state, and
+`O_DIRECT` for cache-bypassing reads when the kernel and device allow it.
+
+### Windows
+
+Two realistic routes, in order of preference:
+
+1. **Read-only handle to `\\.\PhysicalDriveN`** opened with
+   `FILE_FLAG_NO_BUFFERING`, plus `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` and
+   `IOCTL_STORAGE_QUERY_PROPERTY` for identity. Check requires
+   `chkdsk X: /scan` (read-only) and repair `chkdsk X: /f` behind the same
+   gates. SMART comes from `smartctl` (ships as a Windows binary).
+2. **Raw image + portable core** — image on Windows, analyse with the same
+   core. This is a useful interim path.
+
+The code already gates repair on "block device + root"; the Windows port would
+replace "root" with "elevated administrator token".
+
+### macOS
+
+Read `/dev/rdiskN` (character device, unbuffered) rather than `/dev/diskN`.
+Enumeration via `diskutil list -plist` / `diskutil info -plist`. `fsck` variants
+cover HFS+; APFS has no offline fsck and is intentionally guidance-only.
+`smartctl` works for many internal and USB drives. System Integrity Protection
+and Full Disk Access/TCC must be handled by the installer.
+
+### macOS Catalina 10.15 (extra version)
+
+See [catalina.md](catalina.md). It needs an older Rust/`eframe` pin and a
+deployment target of 10.15, because current `eframe` releases target newer SDKs.
+
+### Windows 95 (extra version)
+
+See [windows95.md](windows95.md). Modern Rust cannot produce Win95 binaries;
+the documented fallback is a DOS/FreeDOS scanner on the same read-only
+principles.
+
+## Console storage
+
+Console internal drives are usually proprietary, encrypted or both. SectorScope
+sees them only to the extent the host OS exposes them as block devices:
+
+- **Removable memory cards / USB drives** — fully supported; many consoles use
+  FAT/exFAT, which the tool understands.
+- **Optical game media** — visible as `sr0`/ISO9660.
+- **Internal console drives** — typically not mountable on a PC; raw carving
+  could run if the device is exposed, but filesystem-aware recovery is not
+  implemented. Treat as best-effort/unsupported.
