@@ -631,14 +631,14 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     clone.read(buf)
 }
 
-struct AlignedBuffer {
+pub(crate) struct AlignedBuffer {
     ptr: *mut u8,
     len: usize,
     layout: Layout,
 }
 
 impl AlignedBuffer {
-    fn new(len: usize, align: usize) -> io::Result<Self> {
+    pub(crate) fn new(len: usize, align: usize) -> io::Result<Self> {
         if len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -655,7 +655,7 @@ impl AlignedBuffer {
         Ok(Self { ptr, len, layout })
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: ptr is valid for len bytes and uniquely owned by self.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }

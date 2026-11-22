@@ -189,7 +189,13 @@ impl Meter {
         // reports a sane throughput.
         let effective_rate = if self.rate_bps > 0.0 {
             self.rate_bps
-        } else if elapsed >= 0.05 && done > 0 {
+        } else if elapsed > 0.0
+            && done > 0
+            && total.map(|total| done >= total).unwrap_or(false)
+        {
+            // A fast operation can finish before the first 50 ms sample. Use
+            // the average only once it is complete, so a short interval in the
+            // middle of a job never invents a rate.
             done as f64 / elapsed
         } else {
             0.0

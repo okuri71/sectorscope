@@ -11,6 +11,7 @@ use sectorscope_core::device::{self, TargetInfo};
 use sectorscope_core::fs::{self, RepairAuthority};
 use sectorscope_core::hex::{self, HexDump, HexRequest, HexRow};
 use sectorscope_core::history;
+use sectorscope_core::image::{self, ImageOptions};
 use sectorscope_core::progress::{self, Stage};
 use sectorscope_core::report;
 use sectorscope_core::safety;
@@ -79,9 +80,46 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Read-only sequential surface scan with bad-sector isolation
-    Scan {
+    /// Copy a failing source to an offset-preserving image, with a crash-safe map
+    Image {
         target: String,
+        /// Destination image file (on a different disk)
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+        /// Map file (default: <output>.map.json)
+        #[arg(long)]
+        map: Option<PathBuf>,
+        #[arg(long, default_value = "4MiB")]
+        chunk: String,
+        #[arg(long, default_value_t = 1)]
+        retries: u32,
+        #[arg(long, default_value_t = 100)]
+        retry_delay_ms: u64,
+        /// Copy bad ranges from an existing scan report without re-probing them
+        #[arg(long)]
+        from_scan: Option<PathBuf>,
+        /// Replace an existing destination image
+        #[arg(long)]
+        overwrite: bool,
+        /// Start over instead of resuming from the map
+        #[arg(long)]
+        no_resume: bool,
+        /// Abort at the first unreadable sector instead of zero-filling it
+        #[arg(long)]
+        abort_on_bad: bool,
+        /// Rate limit, e.g. 40MiB; 0 means unlimited
+        #[arg(long, default_value = "0")]
+        rate: String,
+        #[arg(long)]
+        no_direct: bool,
+        /// Print the space preflight and exit without writing
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only sequential surface scan with bad-sector isolation
+    Scan {        target: String,
         #[arg(long, default_value = "4MiB")]
         chunk: String,
         #[arg(long, default_value_t = 4096)]
@@ -213,6 +251,38 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             width,
             json,
         } => cmd_hex(&target, &offset, &length, width, json),
+        Commands::Image {
+            target,
+            output,
+            map,
+            chunk,
+            retries,
+            retry_delay_ms,
+            from_scan,
+            overwrite,
+            no_resume,
+            abort_on_bad,
+            rate,
+            no_direct,
+            dry_run,
+            json,
+        } => cmd_image(
+            &target,
+            &output,
+            map,
+            &chunk,
+            retries,
+            retry_delay_ms,
+            from_scan,
+            overwrite,
+            !no_resume,
+            !abort_on_bad,
+            &rate,
+            !no_direct,
+            dry_run,
+            json,
+            cancel,
+        ),
         Commands::Scan {
             target,
             chunk,
@@ -224,8 +294,7 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             stop_on_error,
             no_smart,
             json,
-        } => cmd_scan(
-            &target,
+        } => cmd_scan(            &target,
             &chunk,
             tiles,
             slow_ms,
@@ -787,6 +856,173 @@ fn hex_offset_digits(max_offset: u64) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn cmd_image(
+    target_path: &str,
+    output: &Path,
+    map_path: Option<PathBuf>,
+    chunk: &str,
+    retries: u32,
+    retry_delay_ms: u64,
+    from_scan: Option<PathBuf>,
+    overwrite: bool,
+    resume: bool,
+    fill_bad: bool,
+    rate: &str,
+    direct: bool,
+    dry_run: bool,
+    json: bool,
+    cancel: &AtomicBool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    safety::require_source_access(&target).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let chunk_size = parse_size(chunk)?;
+    let rate_limit_bps = parse_size(rate)?;
+    let map_path = map_path.unwrap_or_else(|| image::default_map_path(output));
+    let existing_map = image::load_map(&map_path)
+        .with_context(|| format!("loading image map {}", map_path.display()))?;
+
+    let mut preskip = Vec::new();
+    if let Some(scan_path) = from_scan {
+        let scan: ScanReport = report::load_json(&scan_path)
+            .with_context(|| format!("loading scan report {}", scan_path.display()))?;
+        preskip = scan.bad_ranges.clone();
+    }
+
+    let options = ImageOptions {
+        chunk_size,
+        max_retries: retries,
+        retry_delay_ms,
+        preskip: preskip.clone(),
+        fill_bad,
+        rate_limit_bps,
+        direct_io: direct,
+        resume,
+        overwrite,
+        sync_every_bytes: 128 * 1024 * 1024,
+    };
+
+    let plan = image::preflight(&target, output, existing_map.as_ref())?;
+    if json && dry_run {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(if plan.sufficient { 0 } else { 3 });
+    }
+    if !json {
+        println!("Image preflight");
+        println!("  Source:       {}", target.path.display());
+        println!("  Destination:  {}", output.display());
+        println!("  Map:          {}", map_path.display());
+        println!("  Needed now:   {}", util::human_bytes(plan.required));
+        match plan.available {
+            Some(available) => println!("  Available:    {}", util::human_bytes(available)),
+            None => println!("  Available:    unknown"),
+        }
+        if plan.shortfall > 0 {
+            println!("  Shortfall:    {}", util::human_bytes(plan.shortfall));
+        }
+        if !preskip.is_empty() {
+            println!(
+                "  Fast skip:    {} known bad range(s) from the scan report",
+                preskip.len()
+            );
+        }
+        for note in &plan.notes {
+            println!("  note: {note}");
+        }
+    }
+    if !plan.sufficient {
+        if !json {
+            eprintln!(
+                "refusing to start: the destination needs {} more space. Nothing was written.",
+                util::human_bytes(plan.shortfall.max(plan.required.saturating_sub(plan.available.unwrap_or(0))))
+            );
+        }
+        return Ok(3);
+    }
+    if dry_run {
+        if !json {
+            println!("Preflight passed; no bytes were written (--dry-run).");
+        }
+        return Ok(0);
+    }
+
+    let mut progress = Progress::new(json);
+    let result = image::create(
+        &target,
+        output,
+        &map_path,
+        &options,
+        existing_map.as_ref(),
+        cancel,
+        |snapshot| progress.image(snapshot),
+    );
+    progress.finish();
+
+    match result {
+        Ok(map) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&map)?);
+            } else {
+                println!("Image:        {}", map.destination.display());
+                println!("Map:          {}", map_path.display());
+                println!(
+                    "Copied:       {} this run, {} of {} ({}%)",
+                    util::human_bytes(map.bytes_read_this_run),
+                    util::human_bytes(map.resume_offset),
+                    util::human_bytes(map.total_bytes),
+                    map.percent()
+                );
+                println!(
+                    "Bad sectors:  {} range(s), {} zero-filled",
+                    map.bad_ranges.len(),
+                    util::human_bytes(map.bad_bytes())
+                );
+                println!("Read errors:  {}", map.error_events);
+                if map.bad_ranges_truncated {
+                    println!("note: the bad-range list was truncated at 100,000 entries");
+                }
+                println!(
+                    "Status:       {}",
+                    if map.completed {
+                        "complete"
+                    } else if map.cancelled {
+                        "cancelled (run again to resume)"
+                    } else {
+                        "incomplete"
+                    }
+                );
+                for note in &map.notes {
+                    println!("note: {note}");
+                }
+                println!();
+                println!(
+                    "Next: work from {}, not the original source. \
+                     Repair or salvage from the image, then verify the result.",
+                    output.display()
+                );
+            }
+            Ok(if map.completed {
+                0
+            } else if map.cancelled {
+                130
+            } else {
+                1
+            })
+        }
+        Err(image::ImageError::InsufficientSpace {
+            required,
+            available,
+            shortfall,
+        }) => {
+            if !json {
+                eprintln!("refusing to start: need {required}, only {available} available ({shortfall} short)");
+            }
+            Ok(3)
+        }
+        Err(error) => Err(anyhow::anyhow!("imaging failed: {error}")),
+    }
+}
+
 fn cmd_scan(
     target_path: &str,
     chunk: &str,
@@ -1491,6 +1727,25 @@ impl Progress {
             snapshot.candidates_found, snapshot.files_written
         );
         self.emit(&sample, snapshot.percent / 100.0, &detail);
+        self.last = Instant::now();
+    }
+
+    fn image(&mut self, snapshot: &image::ImageSnapshot) {
+        if self.json {
+            return;
+        }
+        if !snapshot.finished
+            && self.last.elapsed() < Duration::from_millis(if self.tty { 80 } else { 1500 })
+        {
+            return;
+        }
+        self.stage = Stage::Imaging;
+        let detail = format!(
+            "bad {} range(s)  {} error(s)",
+            snapshot.bad_ranges, snapshot.error_events
+        );
+        let sample = snapshot.sample.clone();
+        self.emit(&sample, sample.fraction, &detail);
         self.last = Instant::now();
     }
 

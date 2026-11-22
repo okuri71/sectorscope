@@ -91,8 +91,38 @@ a partial read error) is reported on stderr; the bytes that were readable are
 still printed. Exit code `1` means a read error occurred after the dump was
 produced.
 
-### `scan <target>`
+### `image <target> --output FILE`
 
+Copy a failing source to an offset-preserving image on another disk. The source
+is read-only; unreadable sectors are zero-filled and recorded in a map.
+
+```sh
+sudo sectorscope-cli image /dev/sdb -o /mnt/backup/sdb.img --dry-run
+sudo sectorscope-cli image /dev/sdb -o /mnt/backup/sdb.img --rate 40MiB
+sudo sectorscope-cli image /dev/sdb -o /mnt/backup/sdb.img \
+    --from-scan sdb-scan.json
+```
+
+| Flag | Effect |
+| --- | --- |
+| `-o, --output FILE` | Destination image file (required) |
+| `--map FILE` | Map path (default `<output>.map.json`) |
+| `--dry-run` | Print the space preflight and write nothing |
+| `--from-scan FILE` | Copy known-bad ranges from a scan report without re-probing |
+| `--rate SIZE` | Limit throughput, e.g. `40MiB`; `0` = unlimited |
+| `--chunk SIZE` | Read size before splitting errors (default `4MiB`) |
+| `--retries N` | Attempts per chunk before sector splitting (default 1) |
+| `--abort-on-bad` | Stop at the first unreadable sector instead of zero-filling |
+| `--overwrite` | Replace an existing destination |
+| `--no-resume` | Ignore the existing map and start over (needs `--overwrite` if the destination exists) |
+| `--no-direct` | Buffered reads |
+| `--json` | Print the final map as JSON |
+
+Exit code `3` means the destination cannot hold the image; nothing is written.
+Interrupted runs resume from the map with the same command. See
+[image.md](image.md).
+
+### `scan <target>`
 Read-only sequential surface scan with bad-sector isolation.
 
 ```sh
@@ -255,7 +285,7 @@ sudo sectorscope-cli scan /dev/sdb --json-progress > progress.ndjson
 | 0 | Success / clean |
 | 1 | Completed but found issues (bad sectors, mismatched check) |
 | 2 | Usage or runtime error |
-| 3 | Reserved: export space preflight refused (not enough free space; nothing written) |
+| 3 | Space preflight refused: the destination cannot hold the image/export; nothing was written |
 | 130 | Cancelled by Ctrl-C |
 
 A second Ctrl-C forces immediate exit.

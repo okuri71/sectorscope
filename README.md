@@ -39,6 +39,10 @@ It ships two front-ends over one shared library:
   CRITICAL`) with a health score and reasons. A background sweep shows the
   state of **every** physical HDD/SSD/removable drive at once in the **Health**
   tab, as badges in the target list, and via `sectorscope-cli health`.
+- **Image-first acquisition** – copy a failing drive to a full-length image on
+  another disk, once. Unreadable sectors are zero-filled and mapped, the map is
+  crash-safe and resumable, known-bad ranges from a scan are skipped without
+  re-probing, and throughput can be capped to keep a weak drive alive.
 - **Damage triage** – separate failing media from a failing cable and a
   failing filesystem by combining SMART, raw-error and read-only fsck evidence,
   with an explicit confidence and the reasons behind the verdict. Recorded

@@ -19,6 +19,7 @@ sectorscope/
 │   │       ├── triage.rs      # hardware vs transport vs filesystem classifier
 │   │       ├── history.rs     # JSONL health trend and growth warnings
 │   │       ├── space.rs       # export space preflight and blockers
+│   │       ├── image.rs       # offset-preserving imaging, map, resume, rate limit
 │   │       ├── carve.rs       # signature survey, extraction, manifests
 │   │       ├── safety.rs      # destination/root/mount/confirmation guards
 │   │       └── report.rs      # report paths + atomic JSON read/write
@@ -105,6 +106,24 @@ each run makes "is it getting worse?" answerable without a second snapshot.
 History is best-effort: a read-only home directory or a full disk never fails
 the scan or health command.
 
+## Data flow: image first
+
+```
+preflight (free space, existing map)
+   │
+   ▼
+source (read-only) ──► chunk read ──► write at same offset ──► destination
+                          │ fail: retry, halve to one sector,
+                          │       zero-fill, record in map
+                          ▼
+                    fsync data, then atomically advance map
+```
+
+The map is the contract between this module and everything after it: salvage,
+repair and verification read the image, not the original. A finished image is
+exactly `source.size_bytes`, so offsets never move. `bad_ranges` is the list of
+places where the bytes are synthetic zeros.
+
 ## Data flow: recovery
 
 ```
@@ -155,7 +174,8 @@ Override with `SECTORSCOPE_DATA_DIR`. Recovery writes a
 `sectorscope-recovery-manifest.json` into the destination. Trend history is
 JSON Lines, one file per target, under `.../sectorscope/history/` (FNV-hashed
 name with a readable prefix). A damaged line is skipped rather than discarding
-the whole file.
+the whole file. An image map is JSON next to the image
+(`<output>.map.json`), written atomically after each data sync.
 
 ## Why external tools
 

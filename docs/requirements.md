@@ -33,7 +33,8 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 24 | Distinguish hardware damage from software/filesystem damage | Done | `core/triage.rs`; **Triage** tab; `sectorscope-cli triage`; see `triage.md` |
 | 25 | Health/counter trend over time, not one snapshot | Done | `core/history.rs`; `sectorscope-cli history`; growth warnings in triage |
 | 26 | Progress bar with percentage **and** expected time to finish | Done | `core/progress.rs` (EWMA rate, ETA, stages, stalled detection); CLI bar + `--json-progress`; GUI progress strip |
-| 27 | State the space needed before exporting/recovering | Done (estimator) | `core/space.rs` line-by-line estimate, 5% margin, shortfall, FAT32 4 GiB blocker. Export pipeline preflight lands in M3; until then `recover` reports its estimate before writing |
+| 27 | State the space needed before exporting/recovering | Done | `core/space.rs` line-by-line estimate, 5% margin, shortfall, FAT32 4 GiB blocker. `image` enforces an exact preflight with exit 3 before writing. Export pipeline preflight lands in M3 |
+| 28 | Work from an image, not the failing drive | Done | `core/image.rs`; `sectorscope-cli image`; crash-safe map, resume, fast skip, rate limit; see `image.md` |
 
 ## Notes on the honest gaps
 

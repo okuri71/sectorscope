@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (49 tests, all passing):
+Current coverage (55 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -24,6 +24,7 @@ Current coverage (49 tests, all passing):
 | Triage | media vs filesystem vs transport scoring, split evidence, missing evidence |
 | History | JSONL round-trip, growth warnings, corrupt-line tolerance |
 | Space | margin/rounding, shortfall, FAT32 4 GiB blocker, nearest existing parent |
+| Image | byte-for-byte copy, preflight, destination guard, fast-skip zeros, resume offset, rate limit |
 
 These run against temporary images under `tempfile`. No device is touched.
 
@@ -50,7 +51,27 @@ Extract OK: /tmp/.../000001_png_000000004096.png (641 B), manifest ...
 Selftest passed.
 ```
 
-## 3. Health sweep check
+## 3. Image check
+
+Imaging is safe to exercise on a file, and the map is the important output:
+
+```sh
+head -c 8388608 /dev/urandom > /tmp/src.img
+sectorscope-cli image /tmp/src.img -o /tmp/out.img --dry-run
+sectorscope-cli image /tmp/src.img -o /tmp/out.img --rate 40MiB
+cmp /tmp/src.img /tmp/out.img
+sectorscope-cli image /tmp/src.img -o /tmp/out.img      # already complete
+```
+
+Verify that:
+
+- the dry run prints required and available space and writes nothing,
+- an 8 MiB copy matches `cmp` byte for byte,
+- the map reports `completed: true` and `resume_offset` equals the size,
+- editing `resume_offset` to half and re-running copies only the second half,
+- pointing the destination at a full filesystem exits `3` and creates no file.
+
+## 4. Health sweep check
 
 The health feature is read-only and needs no writes:
 
@@ -67,7 +88,7 @@ Verify that:
 - an unreadable drive reports the exact reason instead of a blank grade,
 - exit code is `1` when any drive is `WARNING`/`CRITICAL`.
 
-## 4. Manual GUI check (X11)
+## 5. Manual GUI check (X11)
 
 ```sh
 WINIT_UNIX_BACKEND=x11 ./target/debug/sectorscope
