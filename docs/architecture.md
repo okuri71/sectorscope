@@ -15,6 +15,10 @@ sectorscope/
 │   │       ├── fs.rs          # fs metadata, check/repair plans, gated execution
 │   │       ├── hex.rs         # read-only hex/ASCII window reader
 │   │       ├── scan.rs        # read-only surface scan, error isolation, tiles
+│   │       ├── progress.rs    # shared stage/rate/ETA model for GUI + CLI
+│   │       ├── triage.rs      # hardware vs transport vs filesystem classifier
+│   │       ├── history.rs     # JSONL health trend and growth warnings
+│   │       ├── space.rs       # export space preflight and blockers
 │   │       ├── carve.rs       # signature survey, extraction, manifests
 │   │       ├── safety.rs      # destination/root/mount/confirmation guards
 │   │       └── report.rs      # report paths + atomic JSON read/write
@@ -45,6 +49,19 @@ program, a future daemon, or a privileged helper.
   bytes and ASCII gutter, plus truncation/error notes.
 - `carve::SurveyReport` + `Survey` — per-type counts/sizes and the candidate
   list retained for extraction.
+- `progress::Meter`/`Stage`/`Sample` — the single progress model shared by both
+  front ends: EWMA rate, smoothed ETA, stage weights, indeterminate mode and a
+  10 Hz throttle. `overall()` combines weighted stages; `pipeline_parts()`
+  describes the triage→export pipeline.
+- `triage::Triage` + `Verdict`/`Evidence` — the classified damage layer, the
+  score per hypothesis and the human-readable reasons. `classify()` takes
+  optional `ScanFacts` and `CheckFacts` so missing evidence lowers confidence
+  instead of guessing.
+- `history::HealthSample`/`Delta`/`Trend` — one JSONL sample per run and the
+  growth warnings derived by comparing them.
+- `space::SpaceEstimate` — the exact, line-by-line destination requirement:
+  payload, per-type rounding, 5% margin, shortfall, and hard blockers such as
+  the FAT32 4 GiB file limit.
 
 ## Data flow: surface scan
 
@@ -67,6 +84,26 @@ ScanReport ──► JSON report  +  final snapshot
 The GUI worker thread owns the scan and sends snapshots. The UI thread only
 polls the channel and repaints, so the window stays responsive and the pulsing
 tile animates independently of I/O.
+
+## Data flow: triage and history
+
+```
+SMART ──┐
+raw scan report ──┤          core::triage::classify
+read-only fsck ──┘   ──►  Verdict + Confidence + Evidence[]
+                                   │
+                                   ├─► CLI table / JSON
+                                   ├─► GUI Triage tab
+                                   └─► core::history::record  (JSONL)
+                                               │
+                                        history / trend
+```
+
+Raw reads bypass the filesystem and fsck ignores unreadable sectors, so running
+both locates the damage in the stack: media, transport or metadata. Recording
+each run makes "is it getting worse?" answerable without a second snapshot.
+History is best-effort: a read-only home directory or a full disk never fails
+the scan or health command.
 
 ## Data flow: recovery
 
@@ -96,6 +133,7 @@ is not on the same physical disk as the source, and has enough free space.
 | Recovery worker | survey or extract; one at a time |
 | Check worker | one fsck/repair subprocess |
 | Hex worker | one bounded read-only dump window (maximum 1 MiB) |
+| Triage worker | SMART + optional scan/check, then classification and history append |
 
 Cancellation is cooperative: the scan checks the flag between chunks, so it
 stops within one I/O chunk rather than killing a syscall.
@@ -114,7 +152,10 @@ Default locations (`report::data_dir`):
 | Windows | `%APPDATA%\SectorScope` |
 
 Override with `SECTORSCOPE_DATA_DIR`. Recovery writes a
-`sectorscope-recovery-manifest.json` into the destination.
+`sectorscope-recovery-manifest.json` into the destination. Trend history is
+JSON Lines, one file per target, under `.../sectorscope/history/` (FNV-hashed
+name with a readable prefix). A damaged line is skipped rather than discarding
+the whole file.
 
 ## Why external tools
 

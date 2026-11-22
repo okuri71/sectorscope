@@ -39,6 +39,13 @@ It ships two front-ends over one shared library:
   CRITICAL`) with a health score and reasons. A background sweep shows the
   state of **every** physical HDD/SSD/removable drive at once in the **Health**
   tab, as badges in the target list, and via `sectorscope-cli health`.
+- **Damage triage** – separate failing media from a failing cable and a
+  failing filesystem by combining SMART, raw-error and read-only fsck evidence,
+  with an explicit confidence and the reasons behind the verdict. Recorded
+  health trends expose counters that are *growing*, not just high.
+- **Export space preflight** – before any salvage, report the exact destination
+  space needed in a line-by-line breakdown, with the shortfall and hard
+  blockers (for example the FAT32 4 GiB file limit).
 - **Read-only surface scan** – sequential reads with `O_DIRECT` when available,
   recursively splits a failed read down to a single logical sector, records bad
   and slow ranges, writes resumable JSON reports.
@@ -46,9 +53,10 @@ It ships two front-ends over one shared library:
   GUI **Hex / ASCII** tab or with `sectorscope-cli hex`, with adjustable bytes
   per line, ASCII gutter, page navigation and colour-coded printable, control
   and high-bit bytes.
-- **Progress + block map** – GUI progress bar with percentage, throughput, ETA
-  and a whole-device grid of coloured tiles. The tile currently being read
-  pulses white/blue.
+- **Progress + block map** – a shared stage-aware progress model drives a GUI
+  progress bar and a CLI bar with percentage, throughput, ETA and elapsed time;
+  `--json-progress` emits NDJSON. The GUI adds a whole-device grid of coloured
+  tiles, with the tile currently being read pulsing white/blue.
 - **Filesystem check/repair** – plans and runs `e2fsck`, `fsck.fat`,
   `fsck.exfat`, `ntfsfix`, `xfs_repair`, `btrfs check`, `fsck.f2fs`,
   `fsck.minix`, `fsck.hfsplus` — read-only first, repair only behind explicit

@@ -186,9 +186,9 @@ pub fn is_root() -> bool {
     false
 }
 
-/// Free bytes available to an unprivileged writer at `path`.
+/// Free bytes and the allocation unit at `path`.
 #[cfg(unix)]
-pub fn free_bytes(path: &Path) -> io::Result<u64> {
+pub fn fs_space(path: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
 
     let c_path = CString::new(path.as_os_str().as_bytes())
@@ -199,15 +199,22 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    let block = (stat.f_frsize as u64).max(512);
+    Ok((free, block))
 }
 
 #[cfg(not(unix))]
-pub fn free_bytes(_path: &Path) -> io::Result<u64> {
+pub fn fs_space(_path: &Path) -> io::Result<(u64, u64)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "free-space query is not implemented on this platform yet",
     ))
+}
+
+/// Free bytes available to an unprivileged writer at `path`.
+pub fn free_bytes(path: &Path) -> io::Result<u64> {
+    fs_space(path).map(|(free, _)| free)
 }
 
 /// Single-quote a string for a copy/pasteable shell command preview.

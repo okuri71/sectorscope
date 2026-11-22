@@ -30,6 +30,10 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 21 | Documentation under `project-root`, starting with Linux | Done (location moved) | This `docs/` tree; project at `sectorscope` with a move command in the README |
 | 22 | Recover media attached to another PC on the same network | Yes, with caveats | Read-only NBD over SSH or a full remote image; see `network-recovery.md` |
 | 23 | Inspect raw bytes as hex and ASCII | Done | `core/hex.rs`; **Hex / ASCII** GUI tab; `sectorscope-cli hex` |
+| 24 | Distinguish hardware damage from software/filesystem damage | Done | `core/triage.rs`; **Triage** tab; `sectorscope-cli triage`; see `triage.md` |
+| 25 | Health/counter trend over time, not one snapshot | Done | `core/history.rs`; `sectorscope-cli history`; growth warnings in triage |
+| 26 | Progress bar with percentage **and** expected time to finish | Done | `core/progress.rs` (EWMA rate, ETA, stages, stalled detection); CLI bar + `--json-progress`; GUI progress strip |
+| 27 | State the space needed before exporting/recovering | Done (estimator) | `core/space.rs` line-by-line estimate, 5% margin, shortfall, FAT32 4 GiB blocker. Export pipeline preflight lands in M3; until then `recover` reports its estimate before writing |
 
 ## Notes on the honest gaps
 

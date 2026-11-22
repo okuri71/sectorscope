@@ -11,9 +11,11 @@ use sectorscope_core::carve::{
 use sectorscope_core::device::{self, TargetInfo, TargetKind};
 use sectorscope_core::fs::{self, CheckOutcome, FsInfo, RepairAuthority};
 use sectorscope_core::hex::{self, HexDump, HexRequest};
+use sectorscope_core::history;
 use sectorscope_core::report;
 use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
 use sectorscope_core::smart::{self, HealthAssessment, HealthGrade, SmartInfo};
+use sectorscope_core::triage::{self, CheckFacts, ScanFacts};
 use sectorscope_core::util;
 
 use crate::grid;
@@ -29,11 +31,20 @@ const MUTED: Color32 = Color32::from_rgb(150, 160, 175);
 enum Tab {
     Overview,
     Health,
+    Triage,
     Scan,
     Hex,
     Recover,
     Check,
     Log,
+}
+
+struct GlobalProgress {
+    stage: &'static str,
+    detail: String,
+    right: String,
+    fraction: f32,
+    indeterminate: bool,
 }
 
 struct InfoData {
@@ -212,6 +223,35 @@ impl Default for HexUi {
     }
 }
 
+struct TriageRun {
+    triage: triage::Triage,
+    trend: Option<history::Trend>,
+    scan_used: bool,
+    check_used: bool,
+}
+
+struct TriageUi {
+    running: bool,
+    rx: Option<Receiver<Result<TriageRun, String>>>,
+    result: Option<TriageRun>,
+    error: Option<String>,
+    use_last_scan: bool,
+    run_check: bool,
+}
+
+impl Default for TriageUi {
+    fn default() -> Self {
+        Self {
+            running: false,
+            rx: None,
+            result: None,
+            error: None,
+            use_last_scan: true,
+            run_check: false,
+        }
+    }
+}
+
 pub struct SectorScopeApp {
     tab: Tab,
     targets: Vec<TargetInfo>,
@@ -224,6 +264,7 @@ pub struct SectorScopeApp {
     info_loading: bool,
     info_rx: Option<Receiver<InfoData>>,
     health_scan: HealthUi,
+    triage: TriageUi,
     scan: ScanUi,
     recovery: RecoveryUi,
     check: CheckUi,
@@ -246,6 +287,7 @@ impl Default for SectorScopeApp {
             info_loading: false,
             info_rx: None,
             health_scan: HealthUi::default(),
+            triage: TriageUi::default(),
             scan: ScanUi::default(),
             recovery: RecoveryUi::default(),
             check: CheckUi::default(),
@@ -331,6 +373,8 @@ impl SectorScopeApp {
         self.check.rx = None;
         self.hex.loading = false;
         self.hex.rx = None;
+        self.triage.running = false;
+        self.triage.rx = None;
     }
 
     fn select_target(&mut self, target: TargetInfo) {
@@ -358,6 +402,10 @@ impl SectorScopeApp {
         self.hex.loading = false;
         self.hex.rx = None;
         self.hex.auto_loaded = false;
+        self.triage.result = None;
+        self.triage.error = None;
+        self.triage.running = false;
+        self.triage.rx = None;
         self.log(format!(
             "Selected {} ({}, {}).",
             target.path.display(),
@@ -421,13 +469,6 @@ impl SectorScopeApp {
                 }
             }
         }
-        if disconnected {
-            self.scan.rx = None;
-            if self.scan.running {
-                self.scan.running = false;
-                self.scan.error = Some("scan worker stopped unexpectedly".to_string());
-            }
-        }
         for message in messages {
             match message {
                 ScanMessage::Progress(snapshot) => self.scan.snapshot = Some(snapshot),
@@ -461,6 +502,13 @@ impl SectorScopeApp {
                 }
             }
         }
+        if disconnected {
+            self.scan.rx = None;
+            if self.scan.running {
+                self.scan.running = false;
+                self.scan.error = Some("scan worker stopped unexpectedly".to_string());
+            }
+        }
     }
 
     fn poll_recovery(&mut self) {
@@ -476,13 +524,6 @@ impl SectorScopeApp {
                         break;
                     }
                 }
-            }
-        }
-        if disconnected {
-            self.recovery.rx = None;
-            if self.recovery.running {
-                self.recovery.running = false;
-                self.recovery.error = Some("recovery worker stopped unexpectedly".to_string());
             }
         }
         for message in messages {
@@ -525,6 +566,13 @@ impl SectorScopeApp {
                         }
                     }
                 }
+            }
+        }
+        if disconnected {
+            self.recovery.rx = None;
+            if self.recovery.running {
+                self.recovery.running = false;
+                self.recovery.error = Some("recovery worker stopped unexpectedly".to_string());
             }
         }
     }
@@ -664,6 +712,115 @@ impl SectorScopeApp {
         });
     }
 
+    fn poll_triage(&mut self) {
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.triage.rx {
+            match rx.try_recv() {
+                Ok(result) => received = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if disconnected {
+            self.triage.rx = None;
+            if self.triage.running {
+                self.triage.running = false;
+                self.triage.error = Some("triage worker stopped unexpectedly".to_string());
+            }
+        }
+        if let Some(result) = received {
+            self.triage.running = false;
+            self.triage.rx = None;
+            match result {
+                Ok(run) => {
+                    self.log(format!(
+                        "Triage: {} ({})",
+                        run.triage.verdict.label(),
+                        run.triage.confidence.label()
+                    ));
+                    if let Some(trend) = &run.trend {
+                        for warning in &trend.warnings {
+                            self.log(format!("Trend: {warning}"));
+                        }
+                    }
+                    self.triage.result = Some(run);
+                    self.triage.error = None;
+                }
+                Err(error) => {
+                    self.triage.error = Some(error.clone());
+                    self.log(format!("Triage failed: {error}"));
+                }
+            }
+        }
+    }
+
+    fn start_triage(&mut self) {
+        if self.triage.running {
+            return;
+        }
+        let Some(target) = self.target.clone() else {
+            self.triage.error = Some("Select a target first.".to_string());
+            return;
+        };
+        let scan_facts = if self.triage.use_last_scan {
+            self.scan.report.as_ref().map(ScanFacts::from)
+        } else {
+            None
+        };
+        let scan_used = scan_facts.is_some();
+        let run_check = self.triage.run_check;
+        let (tx, rx) = mpsc::channel();
+        self.triage.rx = Some(rx);
+        self.triage.running = true;
+        self.triage.error = None;
+        self.triage.result = None;
+        self.log(format!(
+            "Running damage triage on {}{}.",
+            target.path.display(),
+            if scan_used {
+                " with the last scan report"
+            } else {
+                ""
+            }
+        ));
+
+        std::thread::spawn(move || {
+            let smart_info = smart::read_smart(&target);
+            let health = smart::assess(&smart_info, target.rotational);
+            let check_facts = if run_check {
+                let fs_info = fs::inspect_fs(&target, true);
+                fs_info
+                    .check
+                    .as_ref()
+                    .and_then(|plan| fs::run_check(&target, plan, false, None).ok())
+                    .map(|outcome| CheckFacts::from(&outcome))
+            } else {
+                None
+            };
+            let check_used = check_facts.is_some();
+            let mounted = device::mounted_read_write(&target);
+            let result = triage::classify(
+                Some(&smart_info),
+                Some(&health),
+                scan_facts,
+                check_facts,
+                mounted,
+            );
+            let trend = if smart_info.available {
+                history::record(&target, &smart_info, &health).ok()
+            } else {
+                None
+            };
+            let _ = tx.send(Ok(TriageRun {
+                triage: result,
+                trend,
+                scan_used,
+                check_used,
+            }));
+        });
+    }
+
     fn start_health_scan(&mut self) {
         if self.health_scan.running {
             return;
@@ -756,12 +913,14 @@ impl SectorScopeApp {
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.poll_info();
         self.poll_health();
+        self.poll_triage();
         self.poll_scan();
         self.poll_recovery();
         self.poll_check();
         self.poll_hex();
         if self.info_loading
             || self.health_scan.running
+            || self.triage.running
             || self.scan.running
             || self.recovery.running
             || self.check.running
@@ -963,6 +1122,111 @@ impl SectorScopeApp {
         });
     }
 
+    fn progress_strip(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.active_progress() else {
+            return;
+        };
+        egui::TopBottomPanel::top("global_progress")
+            .exact_height(52.0)
+            .show(ctx, |ui| {
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(state.stage).strong().color(ACCENT));
+                    ui.label(RichText::new(&state.detail).small().color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !state.right.is_empty() {
+                            ui.label(RichText::new(&state.right).small().color(MUTED));
+                        }
+                    });
+                });
+                let mut bar = egui::ProgressBar::new(if state.indeterminate {
+                    0.0
+                } else {
+                    state.fraction.clamp(0.0, 1.0)
+                })
+                .desired_width(ui.available_width())
+                .fill(ACCENT)
+                .animate(true);
+                bar = if state.indeterminate {
+                    bar.text("working…")
+                } else {
+                    bar.text(format!("{:.2}%", state.fraction.clamp(0.0, 1.0) * 100.0))
+                };
+                ui.add(bar);
+            });
+    }
+
+    fn active_progress(&self) -> Option<GlobalProgress> {
+        if self.scan.running {
+            if let Some(snapshot) = &self.scan.snapshot {
+                return Some(GlobalProgress {
+                    stage: "Surface scan",
+                    detail: format!(
+                        "{} / {}  ·  {}  ·  ETA {}",
+                        util::human_bytes(snapshot.bytes_done),
+                        util::human_bytes(snapshot.total_bytes),
+                        util::human_rate(snapshot.speed_bps),
+                        snapshot
+                            .eta_seconds
+                            .map(util::format_duration)
+                            .unwrap_or_else(|| "estimating".to_string())
+                    ),
+                    right: format!("elapsed {}", util::format_duration(snapshot.elapsed_seconds)),
+                    fraction: snapshot.percent / 100.0,
+                    indeterminate: false,
+                });
+            }
+            return Some(GlobalProgress {
+                stage: "Surface scan",
+                detail: "opening the device".to_string(),
+                right: String::new(),
+                fraction: 0.0,
+                indeterminate: true,
+            });
+        }
+        if self.recovery.running {
+            if let Some(snapshot) = &self.recovery.snapshot {
+                return Some(GlobalProgress {
+                    stage: "Recovery",
+                    detail: format!(
+                        "{}  ·  {} candidate(s)  ·  {} file(s)",
+                        snapshot.phase, snapshot.candidates_found, snapshot.files_written
+                    ),
+                    right: format!("{} / {}", util::human_bytes(snapshot.bytes_done), util::human_bytes(snapshot.total_bytes)),
+                    fraction: snapshot.percent / 100.0,
+                    indeterminate: false,
+                });
+            }
+            return Some(GlobalProgress {
+                stage: "Recovery",
+                detail: "preparing".to_string(),
+                right: String::new(),
+                fraction: 0.0,
+                indeterminate: true,
+            });
+        }
+        let (stage, detail) = if self.check.running {
+            ("Filesystem check", "running the read-only tool")
+        } else if self.triage.running {
+            ("Damage triage", "collecting SMART, scan and filesystem evidence")
+        } else if self.hex.loading {
+            ("Hex read", "reading a bounded window")
+        } else if self.health_scan.running {
+            ("Health sweep", "querying every physical drive")
+        } else if self.info_loading {
+            ("Device info", "reading SMART and filesystem metadata")
+        } else {
+            return None;
+        };
+        Some(GlobalProgress {
+            stage,
+            detail: detail.to_string(),
+            right: String::new(),
+            fraction: 0.0,
+            indeterminate: true,
+        })
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
         let mut refresh = false;
         egui::TopBottomPanel::top("top")
@@ -986,6 +1250,7 @@ impl SectorScopeApp {
                     ui.separator();
                     ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
                     ui.selectable_value(&mut self.tab, Tab::Health, "Health");
+                    ui.selectable_value(&mut self.tab, Tab::Triage, "Triage");
                     ui.selectable_value(
                         &mut self.tab,
                         Tab::Scan,
@@ -1252,8 +1517,9 @@ impl SectorScopeApp {
             ui.label("2. Open the Health tab to see every drive's state and usage age.");
             ui.label("3. Review SMART health, usage age and filesystem metadata.");
             ui.label("4. Run a read-only surface scan and watch the block map.");
-            ui.label("5. Inspect raw bytes at any offset in the Hex / ASCII tab.");
-            ui.label("6. Survey recoverable files by type, then extract to a separate disk.");
+            ui.label("5. Separate media, cable and filesystem damage in the Triage tab.");
+            ui.label("6. Inspect raw bytes at any offset in the Hex / ASCII tab.");
+            ui.label("7. Survey recoverable files by type, then extract to a separate disk.");
             ui.add_space(16.0);
             ui.label(
                 RichText::new(
@@ -1772,6 +2038,205 @@ impl SectorScopeApp {
         if let Some(target) = open_target {
             self.tab = Tab::Overview;
             self.select_target(target);
+        }
+    }
+
+    fn triage_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(_target) = self.target.clone() else {
+            self.welcome(ui);
+            return;
+        };
+        let mut run = false;
+        let scan_ready = self.scan.report.is_some();
+
+        card(ui, "Damage triage", |ui| {
+            ui.label(
+                "Separates physical media failure from cable/bridge problems and filesystem \
+                 damage. Evidence is collected read-only: SMART, the last surface scan, and \
+                 optionally a read-only filesystem check.",
+            );
+            ui.add_space(6.0);
+            ui.add_enabled_ui(scan_ready, |ui| {
+                ui.checkbox(
+                    &mut self.triage.use_last_scan,
+                    "Use the last surface scan report",
+                );
+            });
+            if !scan_ready {
+                ui.label(
+                    RichText::new(
+                        "No scan report yet. Run the Surface scan tab for a decisive verdict; \
+                         without raw-read evidence the result stays conservative.",
+                    )
+                    .small()
+                    .color(YELLOW),
+                );
+            }
+            ui.checkbox(
+                &mut self.triage.run_check,
+                "Run a read-only filesystem check",
+            );
+            ui.label(
+                RichText::new("Read-only checks never modify metadata; repair is separate and gated.")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.triage.running,
+                        egui::Button::new(
+                            RichText::new("Run triage").strong().color(Color32::BLACK),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    run = true;
+                }
+                if self.triage.running {
+                    ui.spinner();
+                    ui.label("Collecting evidence...");
+                }
+            });
+            if let Some(error) = &self.triage.error {
+                ui.label(RichText::new(error).color(RED));
+            }
+        });
+
+        if let Some(run_result) = &self.triage.result {
+            let result = &run_result.triage;
+            let color = match result.verdict {
+                triage::Verdict::Hardware => RED,
+                triage::Verdict::Software => ORANGE,
+                triage::Verdict::Transport => ACCENT,
+                triage::Verdict::Inconclusive => MUTED,
+            };
+            card(ui, "Verdict", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, result.verdict.label(), color);
+                    ui.label(
+                        RichText::new(format!("confidence: {}", result.confidence.label()))
+                            .small()
+                            .color(MUTED),
+                    );
+                    if run_result.scan_used {
+                        badge(ui, "raw scan", GREEN);
+                    } else {
+                        badge(ui, "no raw scan", YELLOW);
+                    }
+                    if run_result.check_used {
+                        badge(ui, "filesystem check", GREEN);
+                    } else {
+                        badge(ui, "no filesystem check", YELLOW);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(&result.summary).size(14.0));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("hardware {}", result.hardware_score))
+                            .monospace()
+                            .color(RED),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("software {}", result.software_score))
+                            .monospace()
+                            .color(ORANGE),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("transport {}", result.transport_score))
+                            .monospace()
+                            .color(ACCENT),
+                    );
+                });
+                ui.add_space(6.0);
+                if result.evidence.is_empty() {
+                    ui.label(RichText::new("No evidence collected.").color(MUTED));
+                } else {
+                    egui::Grid::new("triage_evidence")
+                        .num_columns(2)
+                        .striped(true)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            for evidence in &result.evidence {
+                                let (label, color) = match evidence.side {
+                                    triage::Side::Hardware => ("hardware", RED),
+                                    triage::Side::Software => ("software", ORANGE),
+                                    triage::Side::Transport => ("transport", ACCENT),
+                                    triage::Side::Context => ("context", MUTED),
+                                };
+                                ui.label(
+                                    RichText::new(if evidence.points > 0 {
+                                        format!("{label} +{}", evidence.points)
+                                    } else {
+                                        label.to_string()
+                                    })
+                                    .small()
+                                    .monospace()
+                                    .color(color),
+                                );
+                                ui.label(RichText::new(&evidence.detail).small());
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+
+            if !result.notes.is_empty() {
+                card(ui, "Notes", |ui| {
+                    for note in &result.notes {
+                        ui.label(RichText::new(format!("• {note}")).small().color(MUTED));
+                    }
+                });
+            }
+
+            if let Some(trend) = &run_result.trend {
+                card(ui, "Trend history", |ui| {
+                    ui.label(format!(
+                        "{} recorded sample(s), {} to {}",
+                        trend.samples,
+                        trend.first_at.as_deref().unwrap_or("?"),
+                        trend.last_at.as_deref().unwrap_or("?")
+                    ));
+                    if trend.deltas.is_empty() {
+                        ui.label(RichText::new("No counter changes.").small().color(MUTED));
+                    } else {
+                        for delta in &trend.deltas {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {} → {} ({:+})",
+                                    delta.metric, delta.first, delta.last, delta.delta
+                                ))
+                                .small(),
+                            );
+                        }
+                    }
+                    for warning in &trend.warnings {
+                        let color = if warning.starts_with("critical") {
+                            RED
+                        } else {
+                            YELLOW
+                        };
+                        ui.label(RichText::new(format!("• {warning}")).small().color(color));
+                    }
+                });
+            }
+        } else if !self.triage.running {
+            card(ui, "How to read the result", |ui| {
+                ui.label("• HARDWARE / MEDIA: raw reads failed or SMART has pending, uncorrectable or media errors. Image the drive before anything else.");
+                ui.label("• SOFTWARE / FILESYSTEM: raw reads are clean but fsck found inconsistent metadata. A repair or directory rebuild can help.");
+                ui.label("• TRANSPORT / CABLE: interface CRC errors without media errors. Retest on a direct connection.");
+                ui.label("• INCONCLUSIVE: evidence is missing or split. Add a scan and a check.");
+            });
+        }
+
+        if run {
+            self.start_triage();
         }
     }
 
@@ -2602,6 +3067,7 @@ impl eframe::App for SectorScopeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
         self.top_bar(ctx);
+        self.progress_strip(ctx);
         self.bottom_bar(ctx);
         self.left_panel(ctx);
 
@@ -2613,6 +3079,7 @@ impl eframe::App for SectorScopeApp {
             match self.tab {
                 Tab::Overview => self.overview(ui),
                 Tab::Health => self.health_tab(ui),
+                Tab::Triage => self.triage_tab(ui),
                 Tab::Scan => self.scan_tab(ui),
                 Tab::Hex => self.hex_tab(ui),
                 Tab::Recover => self.recovery_tab(ui),

@@ -11,6 +11,7 @@ supported path and the honest gaps.
 | [Requirements map](requirements.md) | Every request from the original brief and where it is implemented. |
 | [Architecture](architecture.md) | Crates, data flow, threads and report formats. |
 | [Health and age](health.md) | Drive states, grading, metrics, removable media, permissions. |
+| [Triage](triage.md) | Separating media, transport and filesystem damage; trend history. |
 | [Safety model](safety.md) | Read-only guarantees, repair gates, same-disk checks. |
 | [CLI reference](cli.md) | Commands, flags, exit codes, examples. |
 | [Recovery guide](recovery.md) | Filetypes, spatial estimates, carving limits. |

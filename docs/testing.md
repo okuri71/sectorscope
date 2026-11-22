@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (17 tests, all passing):
+Current coverage (49 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -20,6 +20,10 @@ Current coverage (17 tests, all passing):
 | Safety | confirmation string must match exactly |
 | Scan | aligned buffer, full image scan, resumed scan skips completed tiles |
 | Carve | type-list parsing, end-to-end PNG survey + extraction + manifest |
+| Progress | EWMA rate, ETA, completion, stall detection, stage weighting |
+| Triage | media vs filesystem vs transport scoring, split evidence, missing evidence |
+| History | JSONL round-trip, growth warnings, corrupt-line tolerance |
+| Space | margin/rounding, shortfall, FAT32 4 GiB blocker, nearest existing parent |
 
 These run against temporary images under `tempfile`. No device is touched.
 
@@ -82,6 +86,12 @@ Verify:
   stay in sync.
 - Check/repair tab: confirm the read-only plan is shown and the repair button
   stays disabled until the confirmation string matches.
+- Triage tab: run it on an image, confirm the verdict card, confidence, scores,
+  evidence rows and the trend/history panel render. With no scan/check the
+  verdict should be `INCONCLUSIVE`, not `GOOD`.
+- Global progress strip: start a scan and a triage run, confirm the strip shows
+  stage, percent, rate, ETA and elapsed, and that stray results do not leave a
+  phantom bar.
 - Log tab records each action.
 
 A screenshot can be captured with:

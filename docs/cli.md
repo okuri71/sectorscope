@@ -144,6 +144,41 @@ sudo sectorscope-cli check /dev/sdb1 --run --repair \
 The target must be unmounted for both check and repair. Mounted targets are
 refused with the mountpoint named.
 
+### `triage <target>`
+
+Classify the damage as media/hardware, transport/cable or filesystem, with a
+confidence and the evidence behind it.
+
+```sh
+sudo sectorscope-cli triage /dev/sdb --scan-report scan.json
+sudo sectorscope-cli triage /dev/sdb --scan --check
+sudo sectorscope-cli triage disk.img --json
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--scan-report FILE` | Reuse an existing scan report instead of scanning now |
+| `--scan` | Run a fresh full surface scan as evidence |
+| `--check` | Run the read-only filesystem check as evidence |
+| `--no-smart` | Skip SMART (image files, USB bridges) |
+| `--no-history` | Do not append this result to the trend history |
+| `--json` | Machine-readable result |
+
+Exit code: `1` for `HARDWARE`, `SOFTWARE` or `TRANSPORT`; `0` for
+`INCONCLUSIVE`. See [triage.md](triage.md).
+
+### `history <target>`
+
+Print the recorded health trend for one target and any growth warnings.
+
+```sh
+sectorscope-cli history /dev/sdb
+sectorscope-cli history /dev/sdb --json
+```
+
+Samples are appended automatically by `health`, `scan` and `triage`. One
+reallocated sector is normal; growth over time is the signal.
+
 ### `recover <target>`
 
 Survey recoverable files by type and optionally carve them.
@@ -204,6 +239,15 @@ On a TTY the CLI draws a bar:
 When stderr is not a TTY it prints periodic percentage lines instead, so logs
 and CI capture stay readable. `--json` suppresses progress entirely.
 
+The bar carries the current stage, percentage, bytes, rate, ETA and any bad or
+slow sector counts. A long stall is marked `STALLED` rather than showing a
+freezing percentage. All commands accept the global `--json-progress` flag,
+which emits one NDJSON event per update instead of drawing a bar:
+
+```sh
+sudo sectorscope-cli scan /dev/sdb --json-progress > progress.ndjson
+```
+
 ## Exit codes
 
 | Code | Meaning |
@@ -211,6 +255,7 @@ and CI capture stay readable. `--json` suppresses progress entirely.
 | 0 | Success / clean |
 | 1 | Completed but found issues (bad sectors, mismatched check) |
 | 2 | Usage or runtime error |
+| 3 | Reserved: export space preflight refused (not enough free space; nothing written) |
 | 130 | Cancelled by Ctrl-C |
 
 A second Ctrl-C forces immediate exit.

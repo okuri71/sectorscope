@@ -10,11 +10,16 @@ use sectorscope_core::carve::{self, FileKind, RecoveryOptions};
 use sectorscope_core::device::{self, TargetInfo};
 use sectorscope_core::fs::{self, RepairAuthority};
 use sectorscope_core::hex::{self, HexDump, HexRequest, HexRow};
+use sectorscope_core::history;
+use sectorscope_core::progress::{self, Stage};
 use sectorscope_core::report;
 use sectorscope_core::safety;
 use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
 use sectorscope_core::smart::{self, HealthAssessment, HealthGrade, SmartInfo};
+use sectorscope_core::triage::{self, CheckFacts, ScanFacts};
 use sectorscope_core::util;
+
+static JSON_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -25,6 +30,9 @@ use sectorscope_core::util;
                   behind an exact confirmation string. Run raw-device commands with sudo."
 )]
 struct Cli {
+    /// Emit one JSON object per progress update (NDJSON) on stderr
+    #[arg(long, global = true)]
+    json_progress: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -40,6 +48,9 @@ enum Commands {
     Health {
         /// Check only this target instead of every physical drive
         target: Option<String>,
+        /// Do not append results to the trend history
+        #[arg(long)]
+        no_history: bool,
         #[arg(long)]
         json: bool,
     },
@@ -129,10 +140,37 @@ enum Commands {
     },
     /// Run an end-to-end scan and carve test on a temporary image
     Selftest,
+    /// Classify damage as hardware, transport or filesystem
+    Triage {
+        target: String,
+        /// Use a previously written scan report instead of scanning now
+        #[arg(long)]
+        scan_report: Option<PathBuf>,
+        /// Run a full surface scan first (slow but decisive)
+        #[arg(long)]
+        scan: bool,
+        /// Also run the read-only filesystem check
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        no_smart: bool,
+        /// Do not append this result to the target's trend history
+        #[arg(long)]
+        no_history: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show recorded SMART trend and growth warnings for a target
+    History {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() {
     let cli = Cli::parse();
+    JSON_PROGRESS.store(cli.json_progress, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
     let handler_cancel = cancel.clone();
     let _ = ctrlc::set_handler(move || {
@@ -157,7 +195,11 @@ fn main() {
 fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
     match cli.command {
         Commands::Devices { json } => cmd_devices(json),
-        Commands::Health { target, json } => cmd_health(target.as_deref(), json),
+        Commands::Health {
+            target,
+            no_history,
+            json,
+        } => cmd_health(target.as_deref(), !no_history, json),
         Commands::Info {
             target,
             json,
@@ -224,6 +266,25 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             cancel,
         ),
         Commands::Selftest => cmd_selftest(cancel),
+        Commands::Triage {
+            target,
+            scan_report,
+            scan,
+            check,
+            no_smart,
+            no_history,
+            json,
+        } => cmd_triage(
+            &target,
+            scan_report,
+            scan,
+            check,
+            !no_smart,
+            !no_history,
+            json,
+            cancel,
+        ),
+        Commands::History { target, json } => cmd_history(&target, json),
     }
 }
 
@@ -259,7 +320,7 @@ fn cmd_devices(json: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_health(target_path: Option<&str>, json: bool) -> Result<i32> {
+fn cmd_health(target_path: Option<&str>, record_history: bool, json: bool) -> Result<i32> {
     let targets = match target_path {
         Some(path) => vec![inspect(path)?],
         None => device::physical_targets().context("enumerating physical drives")?,
@@ -277,6 +338,11 @@ fn cmd_health(target_path: Option<&str>, json: bool) -> Result<i32> {
     for target in &targets {
         let smart_info = smart::read_smart(target);
         let health = smart::assess(&smart_info, target.rotational);
+        if record_history && smart_info.available {
+            if let Err(error) = history::record(target, &smart_info, &health) {
+                eprintln!("note: could not record history for {}: {error}", target.name);
+            }
+        }
         entries.push((target, smart_info, health));
     }
 
@@ -364,6 +430,250 @@ fn truncate(value: &str, max_chars: usize) -> String {
         let mut result: String = value.chars().take(max_chars.saturating_sub(1)).collect();
         result.push('…');
         result
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_triage(
+    target_path: &str,
+    scan_report: Option<PathBuf>,
+    do_scan: bool,
+    do_check: bool,
+    read_smart: bool,
+    record_history: bool,
+    json: bool,
+    cancel: &AtomicBool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let smart_info = if read_smart {
+        Some(smart::read_smart(&target))
+    } else {
+        None
+    };
+    let health = smart_info
+        .as_ref()
+        .map(|info| smart::assess(info, target.rotational));
+
+    let mut scan_facts = None;
+    if let Some(path) = scan_report {
+        let report = report::load_json::<ScanReport>(&path)
+            .with_context(|| format!("loading scan report {}", path.display()))?;
+        scan_facts = Some(ScanFacts::from(&report));
+    } else if do_scan {
+        safety::require_source_access(&target).map_err(|error| anyhow::anyhow!("{error}"))?;
+        if !json {
+            eprintln!("Running a full read-only surface scan first; this can take a while.");
+        }
+        let options = ScanOptions {
+            chunk_size: 4 * 1024 * 1024,
+            tiles: 4096,
+            slow_threshold_ms: 750,
+            max_retries: 1,
+            stop_on_error: false,
+            direct_io: true,
+            include_smart: false,
+        };
+        let mut progress = Progress::new(json);
+        let report = scan::scan(&target, &options, None, cancel, |snapshot| {
+            progress.scan(snapshot);
+        })
+        .map_err(|error| anyhow::anyhow!("scan failed: {error}"))?;
+        progress.finish();
+        let path = report::default_report_path("scan", &target.name);
+        if let Err(error) = report::write_json(&path, &report) {
+            eprintln!("note: could not write scan report: {error}");
+        }
+        scan_facts = Some(ScanFacts::from(&report));
+    }
+
+    let mut check_facts = None;
+    if do_check {
+        let fs_info = fs::inspect_fs(&target, true);
+        match fs_info.check.as_ref() {
+            Some(plan) => match fs::run_check(&target, plan, false, None) {
+                Ok(outcome) => check_facts = Some(CheckFacts::from(&outcome)),
+                Err(error) => eprintln!("note: read-only check could not run: {error}"),
+            },
+            None => eprintln!("note: no read-only check is available for this filesystem"),
+        }
+    }
+
+    let mounted_read_write = device::mounted_read_write(&target);
+    let result = triage::classify(
+        smart_info.as_ref(),
+        health.as_ref(),
+        scan_facts.clone(),
+        check_facts.clone(),
+        mounted_read_write,
+    );
+
+    let mut trend = None;
+    if record_history {
+        if let (Some(smart_info), Some(health)) = (&smart_info, &health) {
+            if smart_info.available {
+                match history::record(&target, smart_info, health) {
+                    Ok(value) => trend = Some(value),
+                    Err(error) => eprintln!("note: could not record history: {error}"),
+                }
+            }
+        }
+    }
+
+    if json {
+        let value = serde_json::json!({
+            "target": target,
+            "smart": smart_info,
+            "health": health,
+            "scan": scan_facts,
+            "check": check_facts,
+            "triage": result,
+            "trend": trend,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!(
+            "Verdict: {}   (confidence: {})",
+            result.verdict.label(),
+            result.confidence.label()
+        );
+        println!("{}", result.summary);
+        println!("\nScores: hardware {}, software {}, transport {}", result.hardware_score, result.software_score, result.transport_score);
+        if !result.evidence.is_empty() {
+            println!("\nEvidence:");
+            for evidence in &result.evidence {
+                let side = match evidence.side {
+                    triage::Side::Hardware => "hardware",
+                    triage::Side::Software => "software",
+                    triage::Side::Transport => "transport",
+                    triage::Side::Context => "context",
+                };
+                if evidence.points > 0 {
+                    println!("  [{side} +{}] {}", evidence.points, evidence.detail);
+                } else {
+                    println!("  [{side}] {}", evidence.detail);
+                }
+            }
+        }
+        if !result.notes.is_empty() {
+            println!("\nNotes:");
+            for note in &result.notes {
+                println!("  - {note}");
+            }
+        }
+        if let Some(trend) = &trend {
+            print_trend(trend);
+        }
+        println!("\nRecorded at {}", result.recorded_at);
+        let mut hints = Vec::new();
+        if scan_facts.is_none() {
+            hints.push("--scan for raw-read evidence");
+        }
+        if !do_check {
+            hints.push("--check for filesystem evidence");
+        }
+        if !hints.is_empty() {
+            println!("Re-run with {} to improve confidence.", hints.join(" and "));
+        }
+    }
+
+    Ok(match result.verdict {
+        triage::Verdict::Hardware | triage::Verdict::Software | triage::Verdict::Transport => 1,
+        triage::Verdict::Inconclusive => 0,
+    })
+}
+
+fn cmd_history(target_path: &str, json: bool) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let samples = history::load(&target.path)
+        .with_context(|| format!("loading history for {}", target.path.display()))?;
+    let trend = history::trend(&samples);
+
+    if json {
+        let value = serde_json::json!({
+            "target": target,
+            "samples": samples,
+            "trend": trend,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else if samples.is_empty() {
+        println!(
+            "No history for {}. Run `sectorscope-cli health {}` or `sectorscope-cli triage {}` \
+             to start recording.",
+            target.path.display(),
+            target.path.display(),
+            target.path.display()
+        );
+        return Ok(0);
+    } else {
+        println!(
+            "History for {} ({} sample(s))\n",
+            target.path.display(),
+            samples.len()
+        );
+        println!(
+            "{:<20} {:<9} {:>5} {:>8} {:>9} {:>9} {:>6} {:>5} {:>7}",
+            "WHEN", "GRADE", "SCORE", "PENDING", "REALLOC", "UNCORR", "CRC", "TEMP", "HOURS"
+        );
+        let start = samples.len().saturating_sub(20);
+        for sample in &samples[start..] {
+            let value = |value: Option<u64>| {
+                value
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            };
+            println!(
+                "{:<20} {:<9} {:>5} {:>8} {:>9} {:>9} {:>6} {:>5} {:>7}",
+                sample.recorded_at,
+                sample.grade,
+                sample
+                    .score
+                    .map(|score| score.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                value(sample.pending_sectors),
+                value(sample.reallocated_sectors),
+                value(sample.uncorrectable_sectors),
+                value(sample.crc_errors),
+                sample
+                    .temperature_c
+                    .map(|value| format!("{value:.0}"))
+                    .unwrap_or_else(|| "-".to_string()),
+                value(sample.power_on_hours),
+            );
+        }
+        print_trend(&trend);
+    }
+
+    Ok(if trend
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("critical"))
+    {
+        1
+    } else {
+        0
+    })
+}
+
+fn print_trend(trend: &history::Trend) {
+    if trend.samples < 2 {
+        return;
+    }
+    println!("\nTrend: {} sample(s), {} .. {}", trend.samples, trend.first_at.as_deref().unwrap_or("?"), trend.last_at.as_deref().unwrap_or("?"));
+    if trend.deltas.is_empty() {
+        println!("  no counter changes recorded");
+    } else {
+        for delta in &trend.deltas {
+            println!(
+                "  {}: {} -> {} ({:+})",
+                delta.metric, delta.first, delta.last, delta.delta
+            );
+        }
+    }
+    if !trend.warnings.is_empty() {
+        println!("\nTrend warnings:");
+        for warning in &trend.warnings {
+            println!("  - {warning}");
+        }
     }
 }
 
@@ -526,6 +836,14 @@ fn cmd_scan(
     };
     report::write_json(&report_path, &scan_report)
         .with_context(|| format!("writing report {}", report_path.display()))?;
+
+    if let (Some(smart_info), Some(health)) = (&scan_report.smart, &scan_report.health) {
+        if smart_info.available {
+            if let Err(error) = history::record(&target, smart_info, health) {
+                eprintln!("note: could not record history: {error}");
+            }
+        }
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&scan_report)?);
@@ -1101,8 +1419,12 @@ fn paint_grade(grade: HealthGrade) -> String {
 struct Progress {
     tty: bool,
     json: bool,
+    json_progress: bool,
     last: Instant,
-    started: Instant,
+    last_emit: Instant,
+    last_fraction: f32,
+    meter: progress::Meter,
+    stage: Stage,
 }
 
 impl Progress {
@@ -1110,8 +1432,12 @@ impl Progress {
         Self {
             tty: std::io::stderr().is_terminal(),
             json,
+            json_progress: JSON_PROGRESS.load(Ordering::Relaxed),
             last: Instant::now() - Duration::from_secs(10),
-            started: Instant::now(),
+            last_emit: Instant::now() - Duration::from_secs(10),
+            last_fraction: 0.0,
+            meter: progress::Meter::new(),
+            stage: Stage::Idle,
         }
     }
 
@@ -1124,41 +1450,17 @@ impl Progress {
         {
             return;
         }
-        let percent = snapshot.percent.clamp(0.0, 100.0);
-        if self.tty {
-            let width = 32usize;
-            let filled = ((percent / 100.0) * width as f32).round() as usize;
-            let bar = format!(
-                "{}{}",
-                "#".repeat(filled.min(width)),
-                "-".repeat(width.saturating_sub(filled))
-            );
-            let eta = snapshot
-                .eta_seconds
-                .map(util::format_duration)
-                .unwrap_or_else(|| "--:--".to_string());
-            eprint!(
-                "\r[{bar}] {percent:6.2}%  {}  {}/s  ETA {eta}  bad {}  slow {}",
-                util::human_bytes(snapshot.bytes_done),
-                util::human_bytes(snapshot.speed_bps.max(0.0) as u64),
-                snapshot.error_events,
-                snapshot.slow_ranges
-            );
-        } else {
-            eprintln!(
-                "{percent:6.2}%  {} / {}  {}/s  ETA {}  bad {}  slow {}",
-                util::human_bytes(snapshot.bytes_done),
-                util::human_bytes(snapshot.total_bytes),
-                util::human_bytes(snapshot.speed_bps.max(0.0) as u64),
-                snapshot
-                    .eta_seconds
-                    .map(util::format_duration)
-                    .unwrap_or_else(|| "--:--".to_string()),
-                snapshot.error_events,
-                snapshot.slow_ranges
-            );
-        }
-        let _ = std::io::stderr().flush();
+        self.stage = Stage::Scanning;
+        let sample = self.meter.observe(
+            Stage::Scanning,
+            snapshot.bytes_done,
+            Some(snapshot.total_bytes).filter(|total| *total > 0),
+        );
+        let detail = format!(
+            "bad {}  slow {}",
+            snapshot.error_events, snapshot.slow_ranges
+        );
+        self.emit(&sample, snapshot.percent / 100.0, &detail);
         self.last = Instant::now();
     }
 
@@ -1171,36 +1473,101 @@ impl Progress {
         {
             return;
         }
-        let percent = snapshot.percent.clamp(0.0, 100.0);
+        let phase = snapshot.phase.to_ascii_lowercase();
+        self.stage = if phase.contains("extract") {
+            Stage::Exporting
+        } else if phase.contains("survey") {
+            Stage::Surveying
+        } else {
+            Stage::Salvaging
+        };
+        let sample = self.meter.observe(
+            self.stage,
+            snapshot.bytes_done,
+            Some(snapshot.total_bytes).filter(|total| *total > 0),
+        );
+        let detail = format!(
+            "{} candidate(s)  {} file(s)",
+            snapshot.candidates_found, snapshot.files_written
+        );
+        self.emit(&sample, snapshot.percent / 100.0, &detail);
+        self.last = Instant::now();
+    }
+
+    fn emit(&mut self, sample: &progress::Sample, fraction: f32, detail: &str) {
+        let fraction = fraction.clamp(0.0, 1.0);
+        // The scan engine emits a final snapshot and the caller a completion
+        // snapshot at the same percentage; do not print the bar twice.
+        if (fraction - self.last_fraction).abs() < 0.0001
+            && self.last_emit.elapsed() < Duration::from_secs(1)
+        {
+            return;
+        }
+        self.last_fraction = fraction;
+        self.last_emit = Instant::now();
+        let percent = fraction * 100.0;
+
+        if self.json_progress {
+            let event = serde_json::json!({
+                "event": "progress",
+                "stage": sample.stage.label().to_ascii_lowercase(),
+                "fraction": fraction,
+                "percent": percent,
+                "bytes_done": sample.bytes_done,
+                "bytes_total": sample.bytes_total,
+                "rate_bps": sample.rate_bps,
+                "eta_seconds": sample.eta_seconds,
+                "elapsed_seconds": sample.elapsed_seconds,
+                "stalled": sample.stalled,
+                "indeterminate": sample.indeterminate,
+                "detail": detail,
+            });
+            eprintln!("{event}");
+            let _ = std::io::stderr().flush();
+            return;
+        }
+
         if self.tty {
-            let width = 32usize;
-            let filled = ((percent / 100.0) * width as f32).round() as usize;
+            let width = 28usize;
+            let filled = ((fraction * width as f32).round() as usize).min(width);
             let bar = format!(
                 "{}{}",
-                "#".repeat(filled.min(width)),
-                "-".repeat(width.saturating_sub(filled))
+                "█".repeat(filled),
+                "░".repeat(width.saturating_sub(filled))
             );
+            let total = sample
+                .bytes_total
+                .map(util::human_bytes)
+                .unwrap_or_else(|| "?".to_string());
+            let stalled = if sample.stalled { "  STALLED" } else { "" };
             eprint!(
-                "\r[{bar}] {percent:6.2}%  {}  {}  {} candidate(s)  {} file(s)",
-                snapshot.phase,
-                util::human_bytes(snapshot.bytes_done),
-                snapshot.candidates_found,
-                snapshot.files_written
+                "\r{:<9} [{bar}] {percent:6.2}%  {}/{total}  {}/s  ETA {}{stalled}  {detail}",
+                sample.stage.label(),
+                util::human_bytes(sample.bytes_done),
+                util::human_bytes(sample.rate_bps.max(0.0) as u64),
+                sample.eta_label(),
             );
         } else {
+            let stalled = if sample.stalled { "  STALLED" } else { "" };
             eprintln!(
-                "{}: {percent:6.2}%  {} candidate(s)  {} file(s)",
-                snapshot.phase, snapshot.candidates_found, snapshot.files_written
+                "{}: {percent:6.2}%  {} / {}  {}/s  ETA {}{stalled}  {detail}",
+                sample.stage.label(),
+                util::human_bytes(sample.bytes_done),
+                sample
+                    .bytes_total
+                    .map(util::human_bytes)
+                    .unwrap_or_else(|| "?".to_string()),
+                util::human_bytes(sample.rate_bps.max(0.0) as u64),
+                sample.eta_label(),
             );
         }
         let _ = std::io::stderr().flush();
-        self.last = Instant::now();
     }
 
     fn finish(&mut self) {
         if !self.json && self.tty {
             eprintln!();
         }
-        self.started = Instant::now();
+        self.stage = Stage::Idle;
     }
 }

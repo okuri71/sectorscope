@@ -134,3 +134,10 @@ whether the platter/flash can actually be read today. They are complementary:
 - `CRITICAL` SMART → do not scan for hours; **clone/recover first**.
 - `GOOD` SMART but read errors during a scan → trust the scan, not the grade.
 - `UNKNOWN` SMART → the scan is your best available health signal.
+
+## From a grade to a diagnosis
+
+A grade says *how* healthy the drive looks, not *why* data is unreadable. When
+the question is "is this the disk, the cable or the filesystem?", run
+`triage` and read [triage.md](triage.md). `history` shows whether counters such
+as reallocated sectors or CRC errors are growing between runs.

@@ -13,10 +13,14 @@ pub mod carve;
 pub mod device;
 pub mod fs;
 pub mod hex;
+pub mod history;
+pub mod progress;
 pub mod report;
 pub mod safety;
 pub mod scan;
 pub mod smart;
+pub mod space;
+pub mod triage;
 pub mod util;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
