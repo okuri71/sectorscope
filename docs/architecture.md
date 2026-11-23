@@ -20,6 +20,7 @@ sectorscope/
 │   │       ├── history.rs     # JSONL health trend and growth warnings
 │   │       ├── space.rs       # export space preflight and blockers
 │   │       ├── image.rs       # offset-preserving imaging, map, resume, rate limit
+│   │       ├── fat.rs         # FAT12/16/32 parser, salvage plan, verified export
 │   │       ├── carve.rs       # signature survey, extraction, manifests
 │   │       ├── safety.rs      # destination/root/mount/confirmation guards
 │   │       └── report.rs      # report paths + atomic JSON read/write
@@ -124,6 +125,25 @@ repair and verification read the image, not the original. A finished image is
 exactly `source.size_bytes`, so offsets never move. `bad_ranges` is the list of
 places where the bytes are synthetic zeros.
 
+## Data flow: FAT salvage (export first)
+
+```
+plan (read-only)                    export (writes destination only)
+  read boot sector + FAT copies        for each exportable entry:
+  walk directory tree, VFAT LFN          create parent under live/deleted/lost+found
+  follow cluster runs                    write .part, fsync, rename
+  classify live/deleted/lost             CRC32, read back if verifying
+  state: ready/partial/overwritten       checkpoint manifest atomically
+  space preflight (hard gate)              │
+        │                                  ▼
+        └──────── verified plan ──────► manifest + tree JSON
+```
+
+The fixer never re-scans the damaged volume. It reads the verified manifest and
+works from the exported tree. The source is opened read-only; every byte lands
+in the destination. A manifest written after each file makes an interrupted
+multi-hour export resumable: verified files are skipped on the next run.
+
 ## Data flow: recovery
 
 ```
@@ -149,6 +169,7 @@ is not on the same physical disk as the source, and has enough free space.
 | Info worker | SMART + filesystem probe for the selected target |
 | Health worker | SMART sweep of every physical drive for the Health tab |
 | Scan worker | one scan at a time; cancel flag is an `AtomicBool` |
+| Salvage worker | FAT plan or export; one at a time |
 | Recovery worker | survey or extract; one at a time |
 | Check worker | one fsck/repair subprocess |
 | Hex worker | one bounded read-only dump window (maximum 1 MiB) |
@@ -175,7 +196,9 @@ Override with `SECTORSCOPE_DATA_DIR`. Recovery writes a
 JSON Lines, one file per target, under `.../sectorscope/history/` (FNV-hashed
 name with a readable prefix). A damaged line is skipped rather than discarding
 the whole file. An image map is JSON next to the image
-(`<output>.map.json`), written atomically after each data sync.
+(`<output>.map.json`), written atomically after each data sync. A FAT export
+writes `sectorscope-fat-tree.json` and `sectorscope-fat-manifest.json` into the
+destination, the manifest atomically after each verified file.
 
 ## Why external tools
 

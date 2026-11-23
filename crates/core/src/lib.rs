@@ -11,6 +11,7 @@
 
 pub mod carve;
 pub mod device;
+pub mod fat;
 pub mod fs;
 pub mod hex;
 pub mod history;

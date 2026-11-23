@@ -9,6 +9,9 @@ use sectorscope_core::carve::{
     self, Candidate, FileKind, RecoveryOptions, RecoveryReport, RecoverySnapshot, SurveyReport,
 };
 use sectorscope_core::device::{self, TargetInfo, TargetKind};
+use sectorscope_core::fat::{
+    self, EntryState, SalvageOptions, SalvagePlan, SalvageReport, SalvageSnapshot,
+};
 use sectorscope_core::fs::{self, CheckOutcome, FsInfo, RepairAuthority};
 use sectorscope_core::hex::{self, HexDump, HexRequest};
 use sectorscope_core::history;
@@ -34,6 +37,7 @@ enum Tab {
     Triage,
     Scan,
     Hex,
+    Salvage,
     Recover,
     Check,
     Log,
@@ -166,6 +170,50 @@ impl Default for RecoveryUi {
     }
 }
 
+enum SalvageMessage {
+    Progress(SalvageSnapshot),
+    PlanDone(Result<SalvagePlan, String>),
+    ExportDone(Result<SalvageReport, String>),
+}
+
+struct SalvageUi {
+    destination: String,
+    include_deleted: bool,
+    lost_chains: bool,
+    include_overwritten: bool,
+    verify: bool,
+    resume: bool,
+    running: bool,
+    exporting: bool,
+    cancel: Arc<AtomicBool>,
+    rx: Option<Receiver<SalvageMessage>>,
+    snapshot: Option<SalvageSnapshot>,
+    plan: Option<SalvagePlan>,
+    report: Option<SalvageReport>,
+    error: Option<String>,
+}
+
+impl Default for SalvageUi {
+    fn default() -> Self {
+        Self {
+            destination: default_salvage_destination(),
+            include_deleted: true,
+            lost_chains: false,
+            include_overwritten: false,
+            verify: true,
+            resume: true,
+            running: false,
+            exporting: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx: None,
+            snapshot: None,
+            plan: None,
+            report: None,
+            error: None,
+        }
+    }
+}
+
 struct CheckUi {
     use_repair: bool,
     running: bool,
@@ -266,6 +314,7 @@ pub struct SectorScopeApp {
     health_scan: HealthUi,
     triage: TriageUi,
     scan: ScanUi,
+    salvage: SalvageUi,
     recovery: RecoveryUi,
     check: CheckUi,
     hex: HexUi,
@@ -289,6 +338,7 @@ impl Default for SectorScopeApp {
             health_scan: HealthUi::default(),
             triage: TriageUi::default(),
             scan: ScanUi::default(),
+            salvage: SalvageUi::default(),
             recovery: RecoveryUi::default(),
             check: CheckUi::default(),
             hex: HexUi::default(),
@@ -367,6 +417,10 @@ impl SectorScopeApp {
         self.recovery.cancel.store(true, Ordering::SeqCst);
         self.scan.running = false;
         self.scan.rx = None;
+        self.salvage.cancel.store(true, Ordering::SeqCst);
+        self.salvage.running = false;
+        self.salvage.exporting = false;
+        self.salvage.rx = None;
         self.recovery.running = false;
         self.recovery.rx = None;
         self.check.running = false;
@@ -389,6 +443,14 @@ impl SectorScopeApp {
         self.scan.report = None;
         self.scan.report_path = None;
         self.scan.error = None;
+        self.salvage.plan = None;
+        self.salvage.report = None;
+        self.salvage.snapshot = None;
+        self.salvage.error = None;
+        self.salvage.running = false;
+        self.salvage.exporting = false;
+        self.salvage.rx = None;
+        self.salvage.cancel.store(false, Ordering::SeqCst);
         self.recovery.survey = None;
         self.recovery.report = None;
         self.recovery.snapshot = None;
@@ -507,6 +569,164 @@ impl SectorScopeApp {
             if self.scan.running {
                 self.scan.running = false;
                 self.scan.error = Some("scan worker stopped unexpectedly".to_string());
+            }
+        }
+    }
+
+    fn start_salvage_plan(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if target.is_block_device() && !util::is_root() {
+            self.salvage.error = Some(
+                "Raw block-device access needs root. Use an image file or launch with sudo."
+                    .to_string(),
+            );
+            return;
+        }
+        let destination = PathBuf::from(self.salvage.destination.trim());
+        if destination.as_os_str().is_empty() {
+            self.salvage.error = Some("Choose a destination directory first.".to_string());
+            return;
+        }
+        let options = SalvageOptions {
+            destination,
+            include_deleted: self.salvage.include_deleted,
+            lost_chains: self.salvage.lost_chains,
+            include_overwritten: self.salvage.include_overwritten,
+            verify: self.salvage.verify,
+            resume: self.salvage.resume,
+        };
+        self.salvage.cancel.store(false, Ordering::SeqCst);
+        self.salvage.running = true;
+        self.salvage.exporting = false;
+        self.salvage.plan = None;
+        self.salvage.report = None;
+        self.salvage.snapshot = None;
+        self.salvage.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.salvage.rx = Some(rx);
+        let cancel = self.salvage.cancel.clone();
+        self.log("Building a FAT salvage plan (read-only)…");
+        std::thread::spawn(move || {
+            let result = fat::plan(&target, &options, &cancel, |snapshot| {
+                let _ = tx.send(SalvageMessage::Progress(snapshot.clone()));
+            })
+            .map_err(|error| error.to_string());
+            let _ = tx.send(SalvageMessage::PlanDone(result));
+        });
+    }
+
+    fn start_salvage_export(&mut self) {
+        let Some(plan) = self.salvage.plan.clone() else {
+            return;
+        };
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let destination = PathBuf::from(self.salvage.destination.trim());
+        if destination != plan.options.destination {
+            self.salvage.error = Some(
+                "The destination changed since the plan was built. Rebuild the plan.".to_string(),
+            );
+            return;
+        }
+        if !plan.space.sufficient {
+            self.salvage.error = Some(
+                "The plan does not fit the destination. Choose another disk or free space first."
+                    .to_string(),
+            );
+            return;
+        }
+        self.salvage.cancel.store(false, Ordering::SeqCst);
+        self.salvage.running = true;
+        self.salvage.exporting = true;
+        self.salvage.snapshot = None;
+        self.salvage.report = None;
+        self.salvage.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.salvage.rx = Some(rx);
+        let cancel = self.salvage.cancel.clone();
+        self.log(format!(
+            "Exporting {} entries to {}…",
+            plan.entries.len(),
+            destination.display()
+        ));
+        std::thread::spawn(move || {
+            let result = fat::export(&target, &plan, &cancel, |snapshot| {
+                let _ = tx.send(SalvageMessage::Progress(snapshot.clone()));
+            })
+            .map_err(|error| error.to_string());
+            let _ = tx.send(SalvageMessage::ExportDone(result));
+        });
+    }
+
+    fn poll_salvage(&mut self) {
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.salvage.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(message) => messages.push(message),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for message in messages {
+            match message {
+                SalvageMessage::Progress(snapshot) => self.salvage.snapshot = Some(snapshot),
+                SalvageMessage::PlanDone(result) => {
+                    self.salvage.running = false;
+                    self.salvage.exporting = false;
+                    match result {
+                        Ok(plan) => {
+                            self.log(format!(
+                                "Salvage plan: {} entries ({} ready, {} partial, {} overwritten); needs {}.",
+                                plan.entries.len(),
+                                plan.totals.ready,
+                                plan.totals.partial,
+                                plan.totals.overwritten,
+                                util::human_bytes(plan.space.required)
+                            ));
+                            self.salvage.plan = Some(plan);
+                        }
+                        Err(error) => {
+                            self.salvage.error = Some(error.clone());
+                            self.log(format!("Salvage plan failed: {error}"));
+                        }
+                    }
+                }
+                SalvageMessage::ExportDone(result) => {
+                    self.salvage.running = false;
+                    self.salvage.exporting = false;
+                    match result {
+                        Ok(report) => {
+                            self.log(format!(
+                                "Salvage export: {} written, {} verified, {} failure(s).",
+                                util::human_bytes(report.bytes_written),
+                                report.verified,
+                                report.failures
+                            ));
+                            self.salvage.report = Some(report);
+                        }
+                        Err(error) => {
+                            self.salvage.error = Some(error.clone());
+                            self.log(format!("Salvage export failed: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.salvage.rx = None;
+            if self.salvage.running {
+                self.salvage.running = false;
+                self.salvage.exporting = false;
+                self.salvage.error = Some("salvage worker stopped unexpectedly".to_string());
             }
         }
     }
@@ -915,6 +1135,7 @@ impl SectorScopeApp {
         self.poll_health();
         self.poll_triage();
         self.poll_scan();
+        self.poll_salvage();
         self.poll_recovery();
         self.poll_check();
         self.poll_hex();
@@ -922,6 +1143,7 @@ impl SectorScopeApp {
             || self.health_scan.running
             || self.triage.running
             || self.scan.running
+            || self.salvage.running
             || self.recovery.running
             || self.check.running
             || self.hex.loading
@@ -1184,6 +1406,34 @@ impl SectorScopeApp {
                 indeterminate: true,
             });
         }
+        if self.salvage.running {
+            if let Some(snapshot) = &self.salvage.snapshot {
+                let detail = match &snapshot.current_path {
+                    Some(path) if snapshot.phase == "export" => {
+                        format!("writing {}", path.chars().take(60).collect::<String>())
+                    }
+                    _ => format!("{} entries found", snapshot.entries_found),
+                };
+                return Some(GlobalProgress {
+                    stage: if snapshot.phase == "export" {
+                        "FAT export"
+                    } else {
+                        "FAT salvage plan"
+                    },
+                    detail,
+                    right: format!("{} file(s)", snapshot.files_written),
+                    fraction: snapshot.sample.fraction,
+                    indeterminate: false,
+                });
+            }
+            return Some(GlobalProgress {
+                stage: "FAT salvage",
+                detail: "reading the filesystem".to_string(),
+                right: String::new(),
+                fraction: 0.0,
+                indeterminate: true,
+            });
+        }
         if self.recovery.running {
             if let Some(snapshot) = &self.recovery.snapshot {
                 return Some(GlobalProgress {
@@ -1260,6 +1510,11 @@ impl SectorScopeApp {
                         &mut self.tab,
                         Tab::Hex,
                         if compact { "Hex" } else { "Hex / ASCII" },
+                    );
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Salvage,
+                        if compact { "Salvage" } else { "FAT salvage" },
                     );
                     ui.selectable_value(
                         &mut self.tab,
@@ -2636,6 +2891,258 @@ impl SectorScopeApp {
         }
     }
 
+    fn salvage_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(_target) = self.target.clone() else {
+            self.welcome(ui);
+            return;
+        };
+        let mut build = false;
+        let mut export = false;
+
+        card(ui, "FAT salvage (export-first)", |ui| {
+            ui.label(
+                "Reads a FAT12/16/32 filesystem, maps live, deleted and orphaned files, states how \
+                 much space the export needs, then writes a verified copy into a separate \
+                 destination. The source is never modified.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Destination");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.salvage.destination)
+                        .desired_width(ui.available_width() - 8.0),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.salvage.include_deleted, "Include deleted entries");
+                ui.checkbox(&mut self.salvage.lost_chains, "Export orphaned chains");
+                ui.checkbox(
+                    &mut self.salvage.include_overwritten,
+                    "Include overwritten (empty placeholder)",
+                );
+                ui.checkbox(&mut self.salvage.verify, "Verify written files");
+                ui.checkbox(&mut self.salvage.resume, "Resume from manifest");
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.salvage.running,
+                        egui::Button::new(
+                            RichText::new("Build plan").strong().color(Color32::BLACK),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    build = true;
+                }
+                let can_export = !self.salvage.running
+                    && self.salvage.plan.is_some()
+                    && self
+                        .salvage
+                        .plan
+                        .as_ref()
+                        .map(|plan| plan.space.sufficient)
+                        .unwrap_or(false);
+                if ui
+                    .add_enabled(can_export, egui::Button::new("Export now"))
+                    .clicked()
+                {
+                    export = true;
+                }
+                if self.salvage.running && ui.button("Stop").clicked() {
+                    self.salvage.cancel.store(true, Ordering::SeqCst);
+                    self.log("Stop requested for salvage operation.");
+                }
+            });
+            if let Some(error) = &self.salvage.error {
+                ui.label(RichText::new(error).color(RED));
+            }
+        });
+
+        if let Some(snapshot) = &self.salvage.snapshot {
+            if self.salvage.running {
+                card(ui, "Progress", |ui| {
+                    ui.add(
+                        egui::ProgressBar::new(snapshot.sample.fraction.clamp(0.0, 1.0))
+                            .show_percentage()
+                            .animate(true)
+                            .desired_width(ui.available_width())
+                            .fill(ACCENT)
+                            .text(format!("{} • {} entries", snapshot.phase, snapshot.entries_found)),
+                    );
+                    if let Some(path) = &snapshot.current_path {
+                        ui.label(
+                            RichText::new(path.chars().take(96).collect::<String>())
+                                .small()
+                                .color(MUTED),
+                        );
+                    }
+                });
+            }
+        }
+
+        if let Some(plan) = &self.salvage.plan {
+            card(ui, "Space preflight", |ui| {
+                let space = &plan.space;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Needed {}", util::human_bytes(space.required))).strong());
+                    match space.available {
+                        Some(available) => ui.label(format!(
+                            "• available {}",
+                            util::human_bytes(available)
+                        )),
+                        None => ui.label("• available unknown"),
+                    };
+                    if space.shortfall > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "• short {}",
+                                util::human_bytes(space.shortfall)
+                            ))
+                            .color(RED)
+                            .strong(),
+                        );
+                    } else {
+                        ui.label(RichText::new("• fits").color(GREEN).strong());
+                    }
+                });
+                egui::Grid::new("salvage_space_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        for line in &space.breakdown {
+                            ui.label(&line.label);
+                            ui.label(util::human_bytes(line.bytes));
+                            ui.end_row();
+                        }
+                    });
+                for blocker in &space.blockers {
+                    ui.label(RichText::new(format!("blocker: {blocker}")).color(RED));
+                }
+            });
+
+            card(ui, "Filesystem & entries", |ui| {
+                egui::Grid::new("salvage_fs_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Filesystem");
+                        ui.label(plan.fat.kind.label());
+                        ui.end_row();
+                        ui.label("Volume label");
+                        ui.label(plan.fat.volume_label.clone().unwrap_or_else(|| "—".to_string()));
+                        ui.end_row();
+                        ui.label("Clusters");
+                        ui.label(format!(
+                            "{} × {}",
+                            plan.fat.cluster_count,
+                            util::human_bytes(plan.fat.cluster_size.into())
+                        ));
+                        ui.end_row();
+                        ui.label("Entries");
+                        ui.label(format!(
+                            "{} ({} live, {} deleted, {} lost)",
+                            plan.totals.files,
+                            plan.totals.live_files,
+                            plan.totals.deleted_files,
+                            plan.totals.lost_chains
+                        ));
+                        ui.end_row();
+                        ui.label("State");
+                        ui.label(format!(
+                            "{} ready, {} partial, {} overwritten",
+                            plan.totals.ready, plan.totals.partial, plan.totals.overwritten
+                        ));
+                        ui.end_row();
+                        ui.label("Recoverable");
+                        ui.label(util::human_bytes(plan.totals.recoverable_bytes));
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("salvage_entries_grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .spacing([14.0, 3.0])
+                            .show(ui, |ui| {
+                                for header in ["STATE", "SIZE", "PATH"] {
+                                    ui.label(RichText::new(header).small().strong().color(MUTED));
+                                }
+                                ui.end_row();
+                                for entry in plan.entries.iter().take(400) {
+                                    let color = match entry.state {
+                                        EntryState::Ready => GREEN,
+                                        EntryState::Partial => YELLOW,
+                                        EntryState::Overwritten => RED,
+                                        EntryState::Empty => MUTED,
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{} · {}", entry.state.label(), entry.kind.label()))
+                                            .small()
+                                            .color(color),
+                                    );
+                                    ui.label(util::human_bytes(entry.size));
+                                    ui.label(entry.path.clone());
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                if plan.entries.len() > 400 {
+                    ui.label(
+                        RichText::new(format!("… {} more", plan.entries.len() - 400))
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+                for warning in plan.warnings.iter().take(6) {
+                    ui.label(RichText::new(format!("warning: {warning}")).small().color(YELLOW));
+                }
+            });
+        }
+
+        if let Some(report) = &self.salvage.report {
+            card(ui, "Export result", |ui| {
+                ui.label(format!(
+                    "{} written in {} file(s); {} verified, {} failure(s), {} skipped.",
+                    util::human_bytes(report.bytes_written),
+                    report.files.iter().filter(|file| !file.skipped).count(),
+                    report.verified,
+                    report.failures,
+                    report.skipped
+                ));
+                ui.label(
+                    RichText::new(format!("Tree: {}", report.tree_path.display()))
+                        .small()
+                        .color(MUTED),
+                );
+                ui.label(
+                    RichText::new(format!("Manifest: {}", report.manifest_path.display()))
+                        .small()
+                        .color(MUTED),
+                );
+                if report.failures > 0 {
+                    ui.label(
+                        RichText::new("Some files failed. Inspect the manifest before trusting the export.")
+                            .color(RED),
+                    );
+                }
+            });
+        }
+
+        if build {
+            self.start_salvage_plan();
+        }
+        if export {
+            self.start_salvage_export();
+        }
+    }
+
     fn recovery_tab(&mut self, ui: &mut egui::Ui) {
         let Some(_target) = self.target.clone() else {
             self.welcome(ui);
@@ -3082,6 +3589,7 @@ impl eframe::App for SectorScopeApp {
                 Tab::Triage => self.triage_tab(ui),
                 Tab::Scan => self.scan_tab(ui),
                 Tab::Hex => self.hex_tab(ui),
+                Tab::Salvage => self.salvage_tab(ui),
                 Tab::Recover => self.recovery_tab(ui),
                 Tab::Check => self.check_tab(ui),
                 Tab::Log => self.log_tab(ui),
@@ -3289,6 +3797,17 @@ fn default_recovery_destination() -> String {
             .to_string()
     } else {
         "sectorscope-recovery".to_string()
+    }
+}
+
+fn default_salvage_destination() -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join("sectorscope-salvage")
+            .display()
+            .to_string()
+    } else {
+        "sectorscope-salvage".to_string()
     }
 }
 

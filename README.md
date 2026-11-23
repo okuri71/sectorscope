@@ -66,6 +66,7 @@ It ships two front-ends over one shared library:
   `fsck.minix`, `fsck.hfsplus` — read-only first, repair only behind explicit
   gates. Encrypted, RAID, LVM and ZFS targets get safe guidance instead of
   dangerous automation.
+- **Export-first FAT salvage** – plan a FAT12/16/32 filesystem read-only, list live, deleted and orphaned files with a ready/partial/overwritten state, state the exact export space needed, then write a verified tree into `live/`, `deleted/` and `lost+found/` with a CRC32-checked, crash-safe, resumable manifest. The GUI **FAT salvage** tab and `sectorscope-cli salvage` share the engine.
 - **Recovery by filetype** – read-only signature survey for JPEG, PNG, PDF,
   ZIP/OOXML and GIF, with per-type counts, complete/unclosed sizes, and an
   estimate of destination space (payload + 5% + 1 MiB). Extraction writes only
@@ -110,6 +111,7 @@ sudo ./target/release/sectorscope-cli info /dev/sdb
 sudo ./target/release/sectorscope-cli hex /dev/sdb --offset 0 --length 512
 sudo ./target/release/sectorscope-cli scan /dev/sdb --report scan.json
 sudo ./target/release/sectorscope-cli recover /dev/sdb --dest ~/recovered --types jpeg,png,pdf
+sudo ./target/release/sectorscope-cli salvage /dev/sdb1 --dest ~/salvage --export
 ```
 
 Read-only operations work on image files without root, which is how the
@@ -124,6 +126,7 @@ Start at [docs/README.md](docs/README.md):
 - [Safety model](docs/safety.md)
 - [CLI reference](docs/cli.md)
 - [Recovery: types, estimates, limits](docs/recovery.md)
+- [FAT salvage: export first](docs/fat-salvage.md)
 - [Platform support matrix](docs/platforms.md)
 - [Linux build and packaging](docs/linux-build.md)
 - [Recovering media on another PC over the network](docs/network-recovery.md)

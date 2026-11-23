@@ -33,8 +33,12 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 24 | Distinguish hardware damage from software/filesystem damage | Done | `core/triage.rs`; **Triage** tab; `sectorscope-cli triage`; see `triage.md` |
 | 25 | Health/counter trend over time, not one snapshot | Done | `core/history.rs`; `sectorscope-cli history`; growth warnings in triage |
 | 26 | Progress bar with percentage **and** expected time to finish | Done | `core/progress.rs` (EWMA rate, ETA, stages, stalled detection); CLI bar + `--json-progress`; GUI progress strip |
-| 27 | State the space needed before exporting/recovering | Done | `core/space.rs` line-by-line estimate, 5% margin, shortfall, FAT32 4 GiB blocker. `image` enforces an exact preflight with exit 3 before writing. Export pipeline preflight lands in M3 |
+| 27 | State the space needed before exporting/recovering | Done | `core/space.rs` line-by-line estimate, 5% margin, shortfall, FAT32 4 GiB blocker. `image` and `salvage` both enforce an exact preflight with exit 3 before writing |
 | 28 | Work from an image, not the failing drive | Done | `core/image.rs`; `sectorscope-cli image`; crash-safe map, resume, fast skip, rate limit; see `image.md` |
+| 29 | Export the directory structure for reading before fixing | Done (FAT) | `core/fat.rs` plan/export/verify; `live/`, `deleted/`, `lost+found/`; tree + manifest JSON; see `fat-salvage.md` |
+| 30 | Fix using the exported data, never the damaged volume | Done (FAT plan/export) | `fat::export` reads only the verified plan; the fix-from-export step is the next milestone |
+| 31 | Recover deleted and orphaned FAT entries | Done | Deleted `0xE5` entries, VFAT LFN, fragmented chains, lost chains, overwritten/partial states |
+| 32 | Crash-safe, resumable export | Done | Per-file `.part` + `fsync` + rename, CRC32 read-back, atomic manifest checkpoints, verified-file skip |
 
 ## Notes on the honest gaps
 

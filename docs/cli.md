@@ -122,6 +122,40 @@ Exit code `3` means the destination cannot hold the image; nothing is written.
 Interrupted runs resume from the map with the same command. See
 [image.md](image.md).
 
+### `salvage <target> --dest DIR`
+
+Plan and export a FAT12/16/32 filesystem from a device or image, export-first.
+Without `--export` it only prints the plan and the space requirement.
+
+```sh
+# plan only
+sectorscope-cli salvage /dev/sdb1 --dest /mnt/backup/sdb1-salvage
+
+# export after the space gate passes
+sectorscope-cli salvage /dev/sdb1 --dest /mnt/backup/sdb1-salvage --export
+
+# from an image, with orphaned chains and a saved plan
+sectorscope-cli salvage disk.img --dest /mnt/backup/salvage --export \
+    --lost-chains --plan /mnt/backup/salvage-plan.json
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--dest DIR` | Destination directory (required) |
+| `--export` | Write the tree after a successful space preflight |
+| `--no-deleted` | Exclude deleted entries |
+| `--lost-chains` | Export orphaned allocations as `lost+found/lost_<cluster>.bin` |
+| `--include-overwritten` | Write zero-byte placeholders for fully overwritten entries |
+| `--no-verify` | Skip the post-write CRC32 read-back |
+| `--no-resume` | Ignore an existing manifest and rewrite everything |
+| `--plan FILE` | Save the plan/structure JSON |
+| `--json` | Print the plan or export report as JSON |
+
+The export writes `live/`, `deleted/` and `lost+found/` plus
+`sectorscope-fat-tree.json` and `sectorscope-fat-manifest.json`. Verified files
+are skipped on a re-run. Exit code `3` means the destination is short and
+nothing was written. See [fat-salvage.md](fat-salvage.md).
+
 ### `scan <target>`
 Read-only sequential surface scan with bad-sector isolation.
 

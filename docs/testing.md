@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (55 tests, all passing):
+Current coverage (62 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -25,6 +25,7 @@ Current coverage (55 tests, all passing):
 | History | JSONL round-trip, growth warnings, corrupt-line tolerance |
 | Space | margin/rounding, shortfall, FAT32 4 GiB blocker, nearest existing parent |
 | Image | byte-for-byte copy, preflight, destination guard, fast-skip zeros, resume offset, rate limit |
+| FAT salvage | FAT12/FAT32 boot parsing, VFAT LFN checksum/assembly, live/deleted/nested planning, fragmented chains, overwritten detection, lost chains, export + verify + resume |
 
 These run against temporary images under `tempfile`. No device is touched.
 
@@ -71,7 +72,39 @@ Verify that:
 - editing `resume_offset` to half and re-running copies only the second half,
 - pointing the destination at a full filesystem exits `3` and creates no file.
 
-## 4. Health sweep check
+## 4. FAT salvage check
+
+FAT media can be built and salvaged entirely with files:
+
+```sh
+D=/tmp/fattest; rm -rf "$D"; mkdir -p "$D"
+head -c 600 /dev/urandom > "$D/hello.bin"
+head -c 100 /dev/urandom > "$D/del.bin"
+mformat -C -i "$D/fat.img" -t 128 -h 4 -n 32 -v SALVAGE -c 1 ::
+mcopy -i "$D/fat.img" "$D/hello.bin" ::HELLO.TXT
+mmd -i "$D/fat.img" ::SUBDIR
+mcopy -i "$D/fat.img" "$D/hello.bin" ::SUBDIR/INNER.TXT
+mcopy -i "$D/fat.img" "$D/del.bin" ::DELETED.BIN
+mdel -i "$D/fat.img" ::DELETED.BIN
+sectorscope-cli salvage "$D/fat.img" --dest "$D/out"
+sectorscope-cli salvage "$D/fat.img" --dest "$D/out" --export
+cmp "$D/hello.bin" "$D/out/live/HELLO.TXT"
+cmp "$D/del.bin" "$D/out/deleted/_ELETED.BIN"
+sectorscope-cli salvage "$D/fat.img" --dest "$D/out" --export   # no-op, verified
+```
+
+Verify that:
+
+- the plan shows the volume label, geometry and the space breakdown,
+- deleted entries are listed as `deleted` with `_` in place of the lost byte,
+- exported live and deleted files match the originals byte for byte,
+- the manifest records `verified: true` for each file,
+- a second export writes zero bytes and skips the verified files,
+- pointing `--dest` at a full filesystem exits `3` and creates no tree.
+
+`mformat`, `mcopy`, `mmd` and `mdel` are part of `mtools`.
+
+## 5. Health sweep check
 
 The health feature is read-only and needs no writes:
 
@@ -88,7 +121,7 @@ Verify that:
 - an unreadable drive reports the exact reason instead of a blank grade,
 - exit code is `1` when any drive is `WARNING`/`CRITICAL`.
 
-## 5. Manual GUI check (X11)
+## 6. Manual GUI check (X11)
 
 ```sh
 WINIT_UNIX_BACKEND=x11 ./target/debug/sectorscope

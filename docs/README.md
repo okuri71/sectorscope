@@ -13,6 +13,7 @@ supported path and the honest gaps.
 | [Health and age](health.md) | Drive states, grading, metrics, removable media, permissions. |
 | [Triage](triage.md) | Separating media, transport and filesystem damage; trend history. |
 | [Image first](image.md) | Copy a failing drive once, with a crash-safe map and space preflight. |
+| [FAT salvage](fat-salvage.md) | Export-first directory recovery for FAT12/16/32 with verification and resume. |
 | [Safety model](safety.md) | Read-only guarantees, repair gates, same-disk checks. |
 | [CLI reference](cli.md) | Commands, flags, exit codes, examples. |
 | [Recovery guide](recovery.md) | Filetypes, spatial estimates, carving limits. |

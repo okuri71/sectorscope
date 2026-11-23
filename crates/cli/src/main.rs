@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use sectorscope_core::carve::{self, FileKind, RecoveryOptions};
 use sectorscope_core::device::{self, TargetInfo};
+use sectorscope_core::fat::{self, EntryState, SalvageOptions};
 use sectorscope_core::fs::{self, RepairAuthority};
 use sectorscope_core::hex::{self, HexDump, HexRequest, HexRow};
 use sectorscope_core::history;
@@ -80,9 +81,38 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Copy a failing source to an offset-preserving image, with a crash-safe map
-    Image {
+    /// Plan and export a FAT12/16/32 filesystem from an image or device
+    Salvage {
         target: String,
+        /// Destination directory for the exported tree
+        #[arg(long)]
+        dest: PathBuf,
+        /// Actually write the files after a successful space preflight
+        #[arg(long)]
+        export: bool,
+        /// Do not include deleted directory entries
+        #[arg(long)]
+        no_deleted: bool,
+        /// Export orphaned allocations as raw lost+found files
+        #[arg(long)]
+        lost_chains: bool,
+        /// Export zero-byte placeholders for fully overwritten entries
+        #[arg(long)]
+        include_overwritten: bool,
+        /// Skip the post-write read-back verification
+        #[arg(long)]
+        no_verify: bool,
+        /// Ignore an existing manifest and rewrite everything
+        #[arg(long)]
+        no_resume: bool,
+        /// Save the plan/structure JSON to this path
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy a failing source to an offset-preserving image, with a crash-safe map
+    Image {        target: String,
         /// Destination image file (on a different disk)
         #[arg(long, short = 'o')]
         output: PathBuf,
@@ -251,6 +281,30 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             width,
             json,
         } => cmd_hex(&target, &offset, &length, width, json),
+        Commands::Salvage {
+            target,
+            dest,
+            export,
+            no_deleted,
+            lost_chains,
+            include_overwritten,
+            no_verify,
+            no_resume,
+            plan,
+            json,
+        } => cmd_salvage(
+            &target,
+            &dest,
+            export,
+            !no_deleted,
+            lost_chains,
+            include_overwritten,
+            !no_verify,
+            !no_resume,
+            plan,
+            json,
+            cancel,
+        ),
         Commands::Image {
             target,
             output,
@@ -856,6 +910,254 @@ fn hex_offset_digits(max_offset: u64) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn cmd_salvage(
+    target_path: &str,
+    destination: &Path,
+    do_export: bool,
+    include_deleted: bool,
+    lost_chains: bool,
+    include_overwritten: bool,
+    verify: bool,
+    resume: bool,
+    plan_path: Option<PathBuf>,
+    json: bool,
+    cancel: &AtomicBool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    safety::require_source_access(&target).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let options = SalvageOptions {
+        destination: destination.to_path_buf(),
+        include_deleted,
+        lost_chains,
+        include_overwritten,
+        verify,
+        resume,
+    };
+
+    let mut progress = Progress::new(json);
+    let plan = match fat::plan(&target, &options, cancel, |snapshot| progress.salvage(snapshot)) {
+        Ok(plan) => plan,
+        Err(fat::FatError::NotFat(message)) => {
+            progress.finish();
+            bail!(
+                "{message}. Salvage currently handles FAT12/16/32; image the source first, \
+                 then use a filesystem-specific tool for other formats."
+            );
+        }
+        Err(error) => {
+            progress.finish();
+            return Err(anyhow::anyhow!("salvage planning failed: {error}"));
+        }
+    };
+    progress.finish();
+
+    if plan.cancelled {
+        if !json {
+            eprintln!("planning was cancelled");
+        }
+        return Ok(130);
+    }
+    if let Some(path) = plan_path {
+        report::write_json(&path, &plan)
+            .with_context(|| format!("writing plan {}", path.display()))?;
+        if !json {
+            println!("Plan saved to {}", path.display());
+        }
+    }
+    if json && !do_export {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(if plan.space.sufficient { 0 } else { 3 });
+    }
+
+    if !json {
+        println!("FAT salvage plan");
+        println!("  Source:      {}", target.path.display());
+        println!(
+            "  Filesystem:  {}, {} clusters of {} bytes",
+            plan.fat.kind.label(),
+            plan.fat.cluster_count,
+            plan.fat.cluster_size
+        );
+        if let Some(label) = &plan.fat.volume_label {
+            println!("  Label:       {label}");
+        }
+        println!(
+            "  Entries:     {} file(s) — {} live, {} deleted, {} lost",
+            plan.totals.files,
+            plan.totals.live_files,
+            plan.totals.deleted_files,
+            plan.totals.lost_chains
+        );
+        println!(
+            "  State:       {} ready, {} partial, {} overwritten, {} empty",
+            plan.totals.ready,
+            plan.totals.partial,
+            plan.totals.overwritten,
+            plan.totals.empty
+        );
+        println!(
+            "  Recoverable: {} of {} declared bytes",
+            util::human_bytes(plan.totals.recoverable_bytes),
+            util::human_bytes(
+                plan.totals.live_bytes + plan.totals.deleted_bytes + plan.totals.lost_bytes
+            )
+        );
+        println!();
+        print_space_estimate(&plan.space);
+        println!();
+        println!(
+            "{:<11} {:<7} {:>10}  {}",
+            "STATE", "KIND", "SIZE", "PATH"
+        );
+        for entry in plan.entries.iter().take(60) {
+            println!(
+                "{:<11} {:<7} {:>10}  {}{}",
+                entry.state.label(),
+                entry.kind.label(),
+                util::human_bytes(entry.size),
+                entry.path,
+                if entry.state == EntryState::Partial {
+                    format!("  ({} recoverable)", util::human_bytes(entry.recoverable_size))
+                } else {
+                    String::new()
+                }
+            );
+        }
+        if plan.entries.len() > 60 {
+            println!(
+                "  … {} more; use --json for the complete plan",
+                plan.entries.len() - 60
+            );
+        }
+        for warning in plan.warnings.iter().take(10) {
+            println!("warning: {warning}");
+        }
+        if plan.warnings.len() > 10 {
+            println!("  … {} more warning(s)", plan.warnings.len() - 10);
+        }
+    }
+
+    if !plan.space.sufficient {
+        if !json {
+            eprintln!();
+            eprintln!(
+                "Refusing to export: the destination is {} short. Nothing was written.",
+                util::human_bytes(plan.space.shortfall)
+            );
+        }
+        return Ok(3);
+    }
+    if !do_export {
+        if !json {
+            println!();
+            println!(
+                "Plan only. Re-run with --export to write the tree into {}.",
+                destination.display()
+            );
+        }
+        return Ok(0);
+    }
+
+    std::fs::create_dir_all(destination)
+        .with_context(|| format!("creating destination {}", destination.display()))?;
+    let mut progress = Progress::new(json);
+    let result = fat::export(&target, &plan, cancel, |snapshot| progress.salvage(snapshot));
+    progress.finish();
+
+    match result {
+        Ok(report) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!();
+                println!("Export");
+                println!("  Tree:        {}", report.tree_path.display());
+                println!("  Manifest:    {}", report.manifest_path.display());
+                println!(
+                    "  Written:     {} in {} file(s), {} directory(ies)",
+                    util::human_bytes(report.bytes_written),
+                    report.files.iter().filter(|file| !file.skipped).count(),
+                    report.directories_created
+                );
+                println!(
+                    "  Verified:    {} of {}",
+                    report.verified,
+                    report.files.iter().filter(|file| !file.skipped).count()
+                );
+                println!("  Failures:    {}", report.failures);
+                println!("  Skipped:     {}", report.skipped);
+                for note in &report.notes {
+                    println!("note: {note}");
+                }
+                println!();
+                println!(
+                    "Next: inspect {} and verify a sample before deleting the source.",
+                    destination.display()
+                );
+            }
+            Ok(if report.cancelled {
+                130
+            } else if report.failures > 0 {
+                1
+            } else {
+                0
+            })
+        }
+        Err(fat::FatError::InsufficientSpace {
+            required,
+            available,
+        }) => {
+            if !json {
+                eprintln!(
+                    "Refusing to export: need {required}, only {available} available. Nothing was written."
+                );
+            }
+            Ok(3)
+        }
+        Err(error) => Err(anyhow::anyhow!("salvage export failed: {error}")),
+    }
+}
+
+fn print_space_estimate(estimate: &sectorscope_core::space::SpaceEstimate) {
+    println!("Space preflight");
+    println!(
+        "  Needed:      {}  (+ {} safety margin)",
+        util::human_bytes(estimate.required),
+        util::human_bytes(
+            estimate
+                .breakdown
+                .iter()
+                .find(|line| line.label.starts_with("safety margin"))
+                .map(|line| line.bytes)
+                .unwrap_or(0)
+        )
+    );
+    match estimate.available {
+        Some(available) => println!("  Available:   {}", util::human_bytes(available)),
+        None => println!("  Available:   unknown (free-space query failed)"),
+    }
+    if estimate.shortfall > 0 {
+        println!("  Shortfall:   {}", util::human_bytes(estimate.shortfall));
+    }
+    for line in &estimate.breakdown {
+        match &line.detail {
+            Some(detail) => println!(
+                "    {:<22} {:>10}  ({detail})",
+                line.label,
+                util::human_bytes(line.bytes)
+            ),
+            None => println!("    {:<22} {:>10}", line.label, util::human_bytes(line.bytes)),
+        }
+    }
+    for blocker in &estimate.blockers {
+        println!("  blocker: {blocker}");
+    }
+    for note in &estimate.notes {
+        println!("  note: {note}");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_image(
     target_path: &str,
@@ -1727,6 +2029,36 @@ impl Progress {
             snapshot.candidates_found, snapshot.files_written
         );
         self.emit(&sample, snapshot.percent / 100.0, &detail);
+        self.last = Instant::now();
+    }
+
+    fn salvage(&mut self, snapshot: &fat::SalvageSnapshot) {
+        if self.json {
+            return;
+        }
+        if !snapshot.finished
+            && self.last.elapsed() < Duration::from_millis(if self.tty { 80 } else { 1500 })
+        {
+            return;
+        }
+        self.stage = if snapshot.phase == "export" {
+            Stage::Exporting
+        } else {
+            Stage::Salvaging
+        };
+        let detail = match snapshot.phase.as_str() {
+            "export" => {
+                let path = snapshot.current_path.as_deref().unwrap_or("");
+                if path.is_empty() {
+                    format!("{} file(s) written", snapshot.files_written)
+                } else {
+                    format!("writing {}", path.chars().take(48).collect::<String>())
+                }
+            }
+            _ => format!("{} entries found", snapshot.entries_found),
+        };
+        let sample = snapshot.sample.clone();
+        self.emit(&sample, sample.fraction, &detail);
         self.last = Instant::now();
     }
 
