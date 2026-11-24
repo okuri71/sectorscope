@@ -15,7 +15,7 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 6a | Health state of every HDD/removable drive at a glance | Done | Background health sweep + **Health** tab, list badges, and `sectorscope-cli health`; see `health.md` |
 | 7 | All possible data | Done (best effort) | Identity, geometry, SMART attributes, filesystem metadata, mount state |
 | 8 | Progress bar with percentage | Done | GUI Progress card; CLI TTY bar + non-TTY percentage |
-| 9 | Grid of coloured squares showing the portion being read/checked | Done | `crates/gui/src/grid.rs`; current tile pulses white/blue |
+| 9 | Grid of coloured squares showing the portion being read/checked | Done | `crates/gui/src/grid.rs`; current tile pulses white/blue; the map scrolls to the end of the disk |
 | 10 | All filesystems | Partial | Plans for ext2/3/4, FAT, exFAT, NTFS, XFS, Btrfs, F2FS, Minix, HFS+; safe guidance for LUKS/ZFS/RAID/read-only FS/APFS |
 | 11 | Console storage where feasible | Partial | Generic USB mass-storage and optical media are visible as block devices; proprietary console filesystems are documented, not parsed |
 | 12 | Information about needed extra storage for recovery | Done | `carve::estimate_required` = payload + 5% + 1 MiB; shown before extraction |
@@ -29,7 +29,7 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 20 | CLI version for recovery mode | Done | `sectorscope-cli recover … [--extract]` |
 | 21 | Documentation under `project-root`, starting with Linux | Done (location moved) | This `docs/` tree; project at `sectorscope` with a move command in the README |
 | 22 | Recover media attached to another PC on the same network | Yes, with caveats | Read-only NBD over SSH or a full remote image; see `network-recovery.md` |
-| 23 | Inspect raw bytes as hex and ASCII | Done | `core/hex.rs`; **Hex / ASCII** GUI tab; `sectorscope-cli hex` |
+| 23 | Inspect raw bytes as hex and ASCII | Done | `core/hex.rs`; **Hex / ASCII** GUI tab; `sectorscope-cli hex`; ASCII finder for literal text or printable runs, with jump-to-offset |
 | 24 | Distinguish hardware damage from software/filesystem damage | Done | `core/triage.rs`; **Triage** tab; `sectorscope-cli triage`; see `triage.md` |
 | 25 | Health/counter trend over time, not one snapshot | Done | `core/history.rs`; `sectorscope-cli history`; growth warnings in triage |
 | 26 | Progress bar with percentage **and** expected time to finish | Done | `core/progress.rs` (EWMA rate, ETA, stages, stalled detection); CLI bar + `--json-progress`; GUI progress strip |
@@ -39,6 +39,7 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 30 | Fix using the exported data, never the damaged volume | Done (FAT plan/export) | `fat::export` reads only the verified plan; the fix-from-export step is the next milestone |
 | 31 | Recover deleted and orphaned FAT entries | Done | Deleted `0xE5` entries, VFAT LFN, fragmented chains, lost chains, overwritten/partial states |
 | 32 | Crash-safe, resumable export | Done | Per-file `.part` + `fsync` + rename, CRC32 read-back, atomic manifest checkpoints, verified-file skip |
+| 33 | Find text/strings in raw bytes | Done | `hex::find` bounded literal or printable-run search; CLI `hex --find`/`--strings`; GUI finder with jump-to-offset |
 
 ## Notes on the honest gaps
 

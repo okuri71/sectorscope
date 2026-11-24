@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (62 tests, all passing):
+Current coverage (66 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -26,6 +26,7 @@ Current coverage (62 tests, all passing):
 | Space | margin/rounding, shortfall, FAT32 4 GiB blocker, nearest existing parent |
 | Image | byte-for-byte copy, preflight, destination guard, fast-skip zeros, resume offset, rate limit |
 | FAT salvage | FAT12/FAT32 boot parsing, VFAT LFN checksum/assembly, live/deleted/nested planning, fragmented chains, overwritten detection, lost chains, export + verify + resume |
+| Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 
 These run against temporary images under `tempfile`. No device is touched.
 
@@ -104,7 +105,21 @@ Verify that:
 
 `mformat`, `mcopy`, `mmd` and `mdel` are part of `mtools`.
 
-## 5. Health sweep check
+## 5. Hex finder check
+
+```sh
+printf '\0\0Hello World\0HELLO WORLD\0' > /tmp/find.bin
+sectorscope-cli hex /tmp/find.bin --find "Hello World"      # 1 hit, exit 0
+sectorscope-cli hex /tmp/find.bin --find "hello world" -i   # 2 hits
+sectorscope-cli hex /tmp/find.bin --strings --min-run 5     # two runs
+sectorscope-cli hex /tmp/find.bin --find "absent"; echo $?  # no hits, exit 4
+```
+
+Verify that offsets are byte-accurate, case folding is optional, printable-run
+mode ignores short runs, and the GUI **Hex / ASCII** tab lists hits and jumps
+to one when clicked.
+
+## 6. Health sweep check
 
 The health feature is read-only and needs no writes:
 
@@ -121,7 +136,7 @@ Verify that:
 - an unreadable drive reports the exact reason instead of a blank grade,
 - exit code is `1` when any drive is `WARNING`/`CRITICAL`.
 
-## 6. Manual GUI check (X11)
+## 7. Manual GUI check (X11)
 
 ```sh
 WINIT_UNIX_BACKEND=x11 ./target/debug/sectorscope

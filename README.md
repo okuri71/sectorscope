@@ -56,7 +56,9 @@ It ships two front-ends over one shared library:
 - **Hex / ASCII reader** – inspect any byte offset of a disk or image in the
   GUI **Hex / ASCII** tab or with `sectorscope-cli hex`, with adjustable bytes
   per line, ASCII gutter, page navigation and colour-coded printable, control
-  and high-bit bytes.
+  and high-bit bytes. An **ASCII finder** searches a bounded span for literal
+  text (case-insensitive optional) or extracts printable string runs, lists
+  each hit with its offset, and jumps straight to it in the dump.
 - **Progress + block map** – a shared stage-aware progress model drives a GUI
   progress bar and a CLI bar with percentage, throughput, ETA and elapsed time;
   `--json-progress` emits NDJSON. The GUI adds a whole-device grid of coloured
@@ -146,9 +148,5 @@ remote machine and copy the image bit-for-bit. A native authenticated agent is
 on the roadmap.
 
 ## Licence
-
-TODO for opencode
-addition of hex/ascii reader, add ascii finder.
-when disk are scanned the window with square representing disk sectors should be scrollable till end of disk
 
 MIT OR Apache-2.0. See [LICENSE.md](LICENSE.md).

@@ -13,7 +13,7 @@ sectorscope/
 │   │       ├── device.rs      # enumeration, TargetInfo, open modes, safety helpers
 │   │       ├── smart.rs       # smartctl JSON parse + health heuristics
 │   │       ├── fs.rs          # fs metadata, check/repair plans, gated execution
-│   │       ├── hex.rs         # read-only hex/ASCII window reader
+│   │       ├── hex.rs         # read-only hex/ASCII window reader + ASCII finder
 │   │       ├── scan.rs        # read-only surface scan, error isolation, tiles
 │   │       ├── progress.rs    # shared stage/rate/ETA model for GUI + CLI
 │   │       ├── triage.rs      # hardware vs transport vs filesystem classifier

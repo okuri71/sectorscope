@@ -83,7 +83,32 @@ sectorscope-cli hex disk.img --offset 0x400 --length 1MiB --json
 | `--offset`, `-o` | `0` | Start byte; decimal, `0x200` or a size suffix |
 | `--length`, `-n` | `512` | Bytes to read; capped at 1 MiB |
 | `--width`, `-w` | `16` | Bytes per line (1–64) |
-| `--json` | off | Print the full dump object, including row-by-row ASCII |
+| `--find TEXT` | off | Search for literal ASCII text instead of dumping one window |
+| `--strings` | off | Search for printable ASCII runs instead of a literal |
+| `--find-start OFFSET` | `--offset` | First byte to search |
+| `--find-bytes SIZE` | `16MiB` | Search span; capped at 4 GiB |
+| `--min-run N` | `4` | Minimum printable run length for `--strings` |
+| `--ignore-case`, `-i` | off | Case-insensitive literal search |
+| `--find-limit N` | `200` | Stop after N hits (`0` = up to 10,000) |
+| `--json` | off | Print the full dump or find report as JSON |
+
+#### ASCII finder
+
+```sh
+# Find a literal string and show its offset and surrounding text
+sectorscope-cli hex disk.img --find "Volume label"
+
+# Case-insensitive, starting at 1 MiB, scanning 256 MiB
+sectorscope-cli hex disk.img --find "password" -i --find-start 1MiB --find-bytes 256MiB
+
+# Extract printable runs of at least 6 bytes
+sectorscope-cli hex disk.img --strings --min-run 6
+```
+
+Matches are listed as `OFFSET SIZE TEXT`. `--find` exits `0` when at least one
+match is found, `4` when none are found, and `130` when cancelled. A span that
+ends before the end of the media is noted; raise `--find-bytes` or move
+`--find-start` to continue.
 
 Reads are buffered rather than `O_DIRECT`, so the offset does not need to be
 sector-aligned. The source is opened read-only. A short window (end of media or
@@ -320,6 +345,7 @@ sudo sectorscope-cli scan /dev/sdb --json-progress > progress.ndjson
 | 1 | Completed but found issues (bad sectors, mismatched check) |
 | 2 | Usage or runtime error |
 | 3 | Space preflight refused: the destination cannot hold the image/export; nothing was written |
+| 4 | `hex --find`/`--strings` completed but found no matches |
 | 130 | Cancelled by Ctrl-C |
 
 A second Ctrl-C forces immediate exit.

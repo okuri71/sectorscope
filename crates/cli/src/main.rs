@@ -10,7 +10,7 @@ use sectorscope_core::carve::{self, FileKind, RecoveryOptions};
 use sectorscope_core::device::{self, TargetInfo};
 use sectorscope_core::fat::{self, EntryState, SalvageOptions};
 use sectorscope_core::fs::{self, RepairAuthority};
-use sectorscope_core::hex::{self, HexDump, HexRequest, HexRow};
+use sectorscope_core::hex::{self, FindReport, FindRequest, HexDump, HexRequest, HexRow};
 use sectorscope_core::history;
 use sectorscope_core::image::{self, ImageOptions};
 use sectorscope_core::progress::{self, Stage};
@@ -78,6 +78,27 @@ enum Commands {
         /// Bytes per line (1-64)
         #[arg(long, short = 'w', default_value_t = 16)]
         width: usize,
+        /// Search for this literal ASCII text instead of dumping a window
+        #[arg(long)]
+        find: Option<String>,
+        /// Extract printable ASCII runs instead of a literal search
+        #[arg(long, conflicts_with = "find")]
+        strings: bool,
+        /// Search starts at this offset (default 0)
+        #[arg(long)]
+        find_start: Option<String>,
+        /// Maximum bytes to search, e.g. 64MiB; capped at 4GiB
+        #[arg(long)]
+        find_bytes: Option<String>,
+        /// Minimum printable run length for --strings
+        #[arg(long, default_value_t = 4)]
+        min_run: usize,
+        /// Case-insensitive literal search
+        #[arg(long, short = 'i')]
+        ignore_case: bool,
+        /// Stop after this many hits (0 = up to 10,000)
+        #[arg(long, default_value_t = 200)]
+        find_limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -279,8 +300,29 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             offset,
             length,
             width,
+            find,
+            strings,
+            find_start,
+            find_bytes,
+            min_run,
+            ignore_case,
+            find_limit,
             json,
-        } => cmd_hex(&target, &offset, &length, width, json),
+        } => cmd_hex(
+            &target,
+            &offset,
+            &length,
+            width,
+            find.as_deref(),
+            strings,
+            find_start.as_deref(),
+            find_bytes.as_deref(),
+            min_run,
+            ignore_case,
+            find_limit,
+            json,
+            cancel,
+        ),
         Commands::Salvage {
             target,
             dest,
@@ -831,14 +873,53 @@ fn cmd_info(target_path: &str, json: bool, read_smart: bool, metadata: bool) -> 
     Ok(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_hex(
     target_path: &str,
     offset_text: &str,
     length_text: &str,
     width: usize,
+    find_text: Option<&str>,
+    strings: bool,
+    find_start_text: Option<&str>,
+    find_bytes_text: Option<&str>,
+    min_run: usize,
+    ignore_case: bool,
+    find_limit: usize,
     json: bool,
+    cancel: &AtomicBool,
 ) -> Result<i32> {
     let target = inspect(target_path)?;
+
+    if let Some(needle) = find_text {
+        return cmd_hex_find(
+            &target,
+            needle,
+            false,
+            find_start_text.unwrap_or(offset_text),
+            find_bytes_text,
+            min_run,
+            ignore_case,
+            find_limit,
+            json,
+            cancel,
+        );
+    }
+    if strings {
+        return cmd_hex_find(
+            &target,
+            "",
+            true,
+            find_start_text.unwrap_or(offset_text),
+            find_bytes_text,
+            min_run,
+            ignore_case,
+            find_limit,
+            json,
+            cancel,
+        );
+    }
+
     let offset = util::parse_size(offset_text).map_err(|error| anyhow::anyhow!(error))?;
     let length = util::parse_size(length_text).map_err(|error| anyhow::anyhow!(error))?;
     if length == 0 {
@@ -860,6 +941,103 @@ fn cmd_hex(
     }
 
     Ok(if dump.error.is_some() { 1 } else { 0 })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_hex_find(
+    target: &TargetInfo,
+    needle: &str,
+    force_strings: bool,
+    start_text: &str,
+    bytes_text: Option<&str>,
+    min_run: usize,
+    ignore_case: bool,
+    limit: usize,
+    json: bool,
+    cancel: &AtomicBool,
+) -> Result<i32> {
+    let start = util::parse_size(start_text).map_err(|error| anyhow::anyhow!(error))?;
+    let max_bytes = match bytes_text {
+        Some(text) => util::parse_size(text).map_err(|error| anyhow::anyhow!(error))?,
+        None => hex::DEFAULT_FIND_BYTES,
+    };
+    let request = FindRequest {
+        start,
+        max_bytes,
+        needle: if force_strings {
+            String::new()
+        } else {
+            needle.to_string()
+        },
+        min_run,
+        ignore_case,
+        limit,
+    };
+
+    let mut progress = Progress::new(json);
+    let report = hex::find(target, &request, cancel, |snapshot| {
+        progress.hex_find(snapshot);
+    })
+    .with_context(|| format!("searching {}", target.path.display()))?;
+    progress.finish();
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_find_report(&report);
+    }
+
+    Ok(if report.cancelled {
+        130
+    } else if report.hits.is_empty() {
+        4
+    } else {
+        0
+    })
+}
+
+fn print_find_report(report: &FindReport) {
+    let mode = if report.needle.is_empty() {
+        "printable runs".to_string()
+    } else {
+        format!("{:?}", report.needle)
+    };
+    println!(
+        "Searched {} of {} for {mode}",
+        util::human_bytes(report.bytes_scanned),
+        util::human_bytes(report.span)
+    );
+    if report.hits.is_empty() {
+        println!("No matches.");
+    } else {
+        println!("{} match(es):", report.hits.len());
+        for hit in &report.hits {
+            let text: String = hit
+                .text
+                .chars()
+                .map(|ch| if ch.is_ascii_graphic() || ch == ' ' { ch } else { '.' })
+                .take(96)
+                .collect();
+            println!(
+                "  0x{:012x}  {:>6}  {}",
+                hit.offset,
+                util::human_bytes(hit.length),
+                text
+            );
+        }
+    }
+    if report.stopped_by_limit {
+        println!("note: stopped at the hit limit; narrow the search or raise --find-limit");
+    }
+    if !report.complete && !report.stopped_by_limit && !report.cancelled {
+        println!("note: search span ended before the end of the target");
+    }
+    for note in &report.notes {
+        println!("note: {note}");
+    }
+    if report.cancelled {
+        println!("search cancelled");
+    }
 }
 
 fn print_hex_dump(dump: &HexDump) {
@@ -909,7 +1087,6 @@ fn hex_offset_digits(max_offset: u64) -> usize {
     needed.max(8)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn cmd_salvage(
     target_path: &str,
@@ -2059,6 +2236,31 @@ impl Progress {
         };
         let sample = snapshot.sample.clone();
         self.emit(&sample, sample.fraction, &detail);
+        self.last = Instant::now();
+    }
+
+    fn hex_find(&mut self, snapshot: &hex::FindProgress) {
+        if self.json {
+            return;
+        }
+        if !snapshot.finished
+            && self.last.elapsed() < Duration::from_millis(if self.tty { 80 } else { 1500 })
+        {
+            return;
+        }
+        self.stage = Stage::Reading;
+        let sample = self.meter.observe(
+            Stage::Reading,
+            snapshot.bytes_done,
+            Some(snapshot.total_bytes).filter(|total| *total > 0),
+        );
+        let detail = format!("{} match(es)", snapshot.hits);
+        let fraction = if snapshot.total_bytes > 0 {
+            snapshot.bytes_done as f32 / snapshot.total_bytes as f32
+        } else {
+            0.0
+        };
+        self.emit(&sample, fraction, &detail);
         self.last = Instant::now();
     }
 

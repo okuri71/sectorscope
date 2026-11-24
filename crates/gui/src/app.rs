@@ -13,7 +13,7 @@ use sectorscope_core::fat::{
     self, EntryState, SalvageOptions, SalvagePlan, SalvageReport, SalvageSnapshot,
 };
 use sectorscope_core::fs::{self, CheckOutcome, FsInfo, RepairAuthority};
-use sectorscope_core::hex::{self, HexDump, HexRequest};
+use sectorscope_core::hex::{self, FindProgress, FindReport, FindRequest, HexDump, HexRequest};
 use sectorscope_core::history;
 use sectorscope_core::report;
 use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
@@ -253,6 +253,21 @@ struct HexUi {
     rx: Option<Receiver<HexOutcome>>,
     dump: Option<HexDump>,
     error: Option<String>,
+    find_text: String,
+    find_bytes_text: String,
+    find_min_run: usize,
+    find_ignore_case: bool,
+    find_loading: bool,
+    find_progress: Option<FindProgress>,
+    find_rx: Option<Receiver<FindMessage>>,
+    find_report: Option<FindReport>,
+    find_error: Option<String>,
+    find_cancel: Arc<AtomicBool>,
+}
+
+enum FindMessage {
+    Progress(FindProgress),
+    Done(Result<FindReport, String>),
 }
 
 impl Default for HexUi {
@@ -267,6 +282,16 @@ impl Default for HexUi {
             rx: None,
             dump: None,
             error: None,
+            find_text: String::new(),
+            find_bytes_text: "16MiB".to_string(),
+            find_min_run: 4,
+            find_ignore_case: false,
+            find_loading: false,
+            find_progress: None,
+            find_rx: None,
+            find_report: None,
+            find_error: None,
+            find_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -427,6 +452,9 @@ impl SectorScopeApp {
         self.check.rx = None;
         self.hex.loading = false;
         self.hex.rx = None;
+        self.hex.find_cancel.store(true, Ordering::SeqCst);
+        self.hex.find_loading = false;
+        self.hex.find_rx = None;
         self.triage.running = false;
         self.triage.rx = None;
     }
@@ -464,6 +492,12 @@ impl SectorScopeApp {
         self.hex.loading = false;
         self.hex.rx = None;
         self.hex.auto_loaded = false;
+        self.hex.find_cancel.store(true, Ordering::SeqCst);
+        self.hex.find_loading = false;
+        self.hex.find_progress = None;
+        self.hex.find_rx = None;
+        self.hex.find_report = None;
+        self.hex.find_error = None;
         self.triage.result = None;
         self.triage.error = None;
         self.triage.running = false;
@@ -932,6 +966,114 @@ impl SectorScopeApp {
         });
     }
 
+    fn start_hex_find(&mut self) {
+        if self.hex.find_loading {
+            return;
+        }
+        let Some(target) = self.target.clone() else {
+            self.hex.find_error = Some("Select a target first.".to_string());
+            return;
+        };
+        let start = match util::parse_size(&self.hex.offset_text) {
+            Ok(value) => value,
+            Err(error) => {
+                self.hex.find_error = Some(format!("Invalid start offset: {error}"));
+                return;
+            }
+        };
+        let max_bytes = match util::parse_size(&self.hex.find_bytes_text) {
+            Ok(value) => value,
+            Err(error) => {
+                self.hex.find_error = Some(format!("Invalid search size: {error}"));
+                return;
+            }
+        };
+        if max_bytes == 0 {
+            self.hex.find_error = Some("Search size must be greater than zero.".to_string());
+            return;
+        }
+        let needle = self.hex.find_text.clone();
+        let request = FindRequest {
+            start,
+            max_bytes,
+            needle: needle.clone(),
+            min_run: self.hex.find_min_run.max(1),
+            ignore_case: self.hex.find_ignore_case,
+            limit: 500,
+        };
+        self.hex.find_cancel.store(false, Ordering::SeqCst);
+        self.hex.find_loading = true;
+        self.hex.find_progress = None;
+        self.hex.find_report = None;
+        self.hex.find_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.hex.find_rx = Some(rx);
+        let cancel = self.hex.find_cancel.clone();
+        self.log(if needle.is_empty() {
+            format!(
+                "Searching {} for printable runs from 0x{start:x}…",
+                util::human_bytes(max_bytes.min(hex::MAX_FIND_BYTES))
+            )
+        } else {
+            format!(
+                "Searching {} for {needle:?} from 0x{start:x}…",
+                util::human_bytes(max_bytes.min(hex::MAX_FIND_BYTES))
+            )
+        });
+        std::thread::spawn(move || {
+            let result = hex::find(&target, &request, &cancel, |snapshot| {
+                let _ = tx.send(FindMessage::Progress(snapshot.clone()));
+            })
+            .map_err(|error| error.to_string());
+            let _ = tx.send(FindMessage::Done(result));
+        });
+    }
+
+    fn poll_hex_find(&mut self) {
+        let mut finished = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.hex.find_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(FindMessage::Progress(snapshot)) => {
+                        self.hex.find_progress = Some(snapshot);
+                    }
+                    Ok(FindMessage::Done(result)) => finished = Some(result),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = finished {
+            self.hex.find_loading = false;
+            self.hex.find_rx = None;
+            match result {
+                Ok(report) => {
+                    self.log(format!(
+                        "ASCII search: {} match(es) in {}.",
+                        report.hits.len(),
+                        util::human_bytes(report.bytes_scanned)
+                    ));
+                    self.hex.find_report = Some(report);
+                    self.hex.find_error = None;
+                }
+                Err(error) => {
+                    self.hex.find_error = Some(error.clone());
+                    self.log(format!("ASCII search failed: {error}"));
+                }
+            }
+        } else if disconnected {
+            self.hex.find_rx = None;
+            if self.hex.find_loading {
+                self.hex.find_loading = false;
+                self.hex.find_error = Some("search worker stopped unexpectedly".to_string());
+            }
+        }
+    }
+
     fn poll_triage(&mut self) {
         let mut received = None;
         let mut disconnected = false;
@@ -1139,6 +1281,7 @@ impl SectorScopeApp {
         self.poll_recovery();
         self.poll_check();
         self.poll_hex();
+        self.poll_hex_find();
         if self.info_loading
             || self.health_scan.running
             || self.triage.running
@@ -1147,6 +1290,7 @@ impl SectorScopeApp {
             || self.recovery.running
             || self.check.running
             || self.hex.loading
+            || self.hex.find_loading
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -1450,6 +1594,32 @@ impl SectorScopeApp {
             return Some(GlobalProgress {
                 stage: "Recovery",
                 detail: "preparing".to_string(),
+                right: String::new(),
+                fraction: 0.0,
+                indeterminate: true,
+            });
+        }
+        if self.hex.find_loading {
+            if let Some(progress) = &self.hex.find_progress {
+                return Some(GlobalProgress {
+                    stage: "ASCII search",
+                    detail: format!("{} match(es)", progress.hits),
+                    right: format!(
+                        "{} / {}",
+                        util::human_bytes(progress.bytes_done),
+                        util::human_bytes(progress.total_bytes)
+                    ),
+                    fraction: if progress.total_bytes > 0 {
+                        progress.bytes_done as f32 / progress.total_bytes as f32
+                    } else {
+                        0.0
+                    },
+                    indeterminate: false,
+                });
+            }
+            return Some(GlobalProgress {
+                stage: "ASCII search",
+                detail: "opening the target".to_string(),
                 right: String::new(),
                 fraction: 0.0,
                 indeterminate: true,
@@ -2597,14 +2767,25 @@ impl SectorScopeApp {
                     ui.label(format!("{} slow region(s)", snapshot.slow_ranges));
                 });
                 ui.add_space(8.0);
-                grid::draw(
-                    ui,
-                    &snapshot.tiles,
-                    snapshot.current_tile,
-                    snapshot.tile_size,
-                    self.scan.running,
-                );
+                egui::ScrollArea::vertical()
+                    .id_salt("scan_block_map")
+                    .max_height(360.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        grid::draw(
+                            ui,
+                            &snapshot.tiles,
+                            snapshot.current_tile,
+                            snapshot.tile_size,
+                            self.scan.running,
+                        );
+                    });
                 grid::legend(ui, &snapshot.tiles);
+                ui.label(
+                    RichText::new("Scroll inside the map to reach the end of the disk.")
+                        .small()
+                        .color(MUTED),
+                );
                 ui.label(
                     RichText::new(format!(
                         "Each square = {} • current tile {} / {}",
@@ -2708,6 +2889,8 @@ impl SectorScopeApp {
         let mut start = false;
         let mut new_offset: Option<u64> = None;
         let mut width_changed = false;
+        let mut run_find = false;
+        let mut jump_to: Option<u64> = None;
 
         // Open the first window automatically the first time this target is
         // shown in the tab; every later read is explicit or page navigation.
@@ -2819,6 +3002,68 @@ impl SectorScopeApp {
                 }
             });
 
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Find ASCII");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hex.find_text)
+                        .desired_width(170.0)
+                        .hint_text("text, or empty for strings"),
+                );
+                ui.label("Search bytes");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hex.find_bytes_text)
+                        .desired_width(90.0)
+                        .hint_text("16MiB"),
+                );
+                ui.label("Min run");
+                ui.add(
+                    egui::DragValue::new(&mut self.hex.find_min_run)
+                        .range(2..=64)
+                        .speed(1.0),
+                );
+                ui.checkbox(&mut self.hex.find_ignore_case, "ignore case");
+                let label = if self.hex.find_text.is_empty() {
+                    "Find strings"
+                } else {
+                    "Find"
+                };
+                if ui
+                    .add_enabled(
+                        !self.hex.find_loading,
+                        egui::Button::new(RichText::new(label).strong().color(Color32::BLACK))
+                            .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    run_find = true;
+                }
+                if self.hex.find_loading && ui.button("Stop search").clicked() {
+                    self.hex.find_cancel.store(true, Ordering::SeqCst);
+                    self.log("Stop requested for ASCII search.");
+                }
+                if self.hex.find_loading {
+                    ui.spinner();
+                }
+            });
+            if let Some(progress) = &self.hex.find_progress {
+                if self.hex.find_loading {
+                    let fraction = if progress.total_bytes > 0 {
+                        progress.bytes_done as f32 / progress.total_bytes as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .show_percentage()
+                            .desired_width(ui.available_width())
+                            .fill(ACCENT)
+                            .text(format!("{} match(es)", progress.hits)),
+                    );
+                }
+            }
+
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
@@ -2888,6 +3133,104 @@ impl SectorScopeApp {
             card(ui, "Window", |ui| {
                 ui.label("No window loaded. Press Read window to dump the selected offset.");
             });
+        }
+
+        if let Some(error) = &self.hex.find_error {
+            ui.label(RichText::new(error).color(RED));
+        }
+        if let Some(report) = &self.hex.find_report {
+            let hits = report.hits.clone();
+            let summary = format!(
+                "{} match(es) in {} of {} searched{}",
+                hits.len(),
+                util::human_bytes(report.bytes_scanned),
+                util::human_bytes(report.span),
+                if report.needle.is_empty() {
+                    " • printable runs"
+                } else {
+                    " • literal"
+                }
+            );
+            let mode = if report.needle.is_empty() {
+                format!("printable runs of at least {}", self.hex.find_min_run.max(1))
+            } else {
+                format!("{:?}", report.needle)
+            };
+            let incomplete = report.stopped_by_limit || (!report.complete && !report.cancelled);
+            let cancelled = report.cancelled;
+            card(ui, "ASCII matches", |ui| {
+                ui.label(summary);
+                ui.label(RichText::new(format!("Query: {mode}")).small().color(MUTED));
+                if cancelled {
+                    ui.label(RichText::new("Search was cancelled.").color(YELLOW));
+                }
+                if incomplete {
+                    ui.label(
+                        RichText::new(
+                            "Search stopped before the end of the requested span. Increase \
+                             Search bytes to go further.",
+                        )
+                        .small()
+                        .color(YELLOW),
+                    );
+                }
+                if hits.is_empty() {
+                    ui.label("No matches. Empty text searches for printable runs.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("hex_find_results")
+                        .max_height(220.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("hex_find_grid")
+                                .num_columns(3)
+                                .striped(true)
+                                .spacing([14.0, 3.0])
+                                .show(ui, |ui| {
+                                    for header in ["OFFSET", "SIZE", "TEXT"] {
+                                        ui.label(
+                                            RichText::new(header).small().strong().color(MUTED),
+                                        );
+                                    }
+                                    ui.end_row();
+                                    for hit in &hits {
+                                        if ui
+                                            .button(format!("0x{:x}", hit.offset))
+                                            .on_hover_text("Jump to this offset")
+                                            .clicked()
+                                        {
+                                            jump_to = Some(hit.offset);
+                                        }
+                                        ui.label(util::human_bytes(hit.length));
+                                        let text: String = hit
+                                            .text
+                                            .chars()
+                                            .map(|ch| {
+                                                if ch.is_ascii_graphic() || ch == ' ' {
+                                                    ch
+                                                } else {
+                                                    '.'
+                                                }
+                                            })
+                                            .take(80)
+                                            .collect();
+                                        ui.label(RichText::new(text).monospace());
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            });
+        }
+
+        if run_find {
+            self.start_hex_find();
+        }
+        if let Some(offset) = jump_to {
+            self.hex.offset_text = offset.to_string();
+            if !self.hex.loading {
+                self.start_hex_read();
+            }
         }
     }
 
