@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (66 tests, all passing):
+Current coverage (73 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -27,6 +27,8 @@ Current coverage (66 tests, all passing):
 | Image | byte-for-byte copy, preflight, destination guard, fast-skip zeros, resume offset, rate limit |
 | FAT salvage | FAT12/FAT32 boot parsing, VFAT LFN checksum/assembly, live/deleted/nested planning, fragmented chains, overwritten detection, lost chains, export + verify + resume |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
+| Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
+| Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
 
 These run against temporary images under `tempfile`. No device is touched.
 
@@ -136,7 +138,37 @@ Verify that:
 - an unreadable drive reports the exact reason instead of a blank grade,
 - exit code is `1` when any drive is `WARNING`/`CRITICAL`.
 
-## 7. Manual GUI check (X11)
+## 7. Forensics check
+
+Partition tables and impact mapping both work on synthetic images:
+
+```sh
+# MBR with two primaries and an extended chain
+sectorscope-cli partitions /tmp/m4test/ptest.img --json | jq '.scheme, (.entries|length)'
+
+# a GPT image: primary and backup headers, CRCs and names
+sectorscope-cli partitions gpt.img
+
+# map a known-bad image range onto a file from the plan
+sectorscope-cli impact fat.img --image-map copy.img.map.json --salvage-plan plan.json
+echo $?   # 1 when a file is affected
+```
+
+Verify that:
+
+- an MBR with a bootable FAT32 primary and a logical NTFS partition lists all
+  entries with the correct absolute offsets,
+- corrupting the primary GPT header CRC makes the report say
+  `backup header was used` and keep both entries,
+- an overlapping partition produces a warning and a gap list,
+- a bad range inside a file's cluster run names that file with a byte-accurate
+  `file_offset`, and `unassigned_bad_bytes` covers ranges outside every file,
+- a fully covered file is `destroyed`, a partially covered one `damaged`, and a
+  readable-but-slow one `slow`,
+- the GUI **Forensics** tab runs both reports without blocking the window and
+  the table scrolls within the pane.
+
+## 8. Manual GUI check (X11)
 
 ```sh
 WINIT_UNIX_BACKEND=x11 ./target/debug/sectorscope

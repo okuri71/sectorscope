@@ -69,6 +69,8 @@ It ships two front-ends over one shared library:
   gates. Encrypted, RAID, LVM and ZFS targets get safe guidance instead of
   dangerous automation.
 - **Export-first FAT salvage** – plan a FAT12/16/32 filesystem read-only, list live, deleted and orphaned files with a ready/partial/overwritten state, state the exact export space needed, then write a verified tree into `live/`, `deleted/` and `lost+found/` with a CRC32-checked, crash-safe, resumable manifest. The GUI **FAT salvage** tab and `sectorscope-cli salvage` share the engine.
+- **Partition-table forensics** – read the MBR, extended EBR chain and GPT primary/backup headers, validate CRC32s, name known partition types, flag hidden/protective slots, and report gaps, overlaps and out-of-range partitions without editing anything.
+- **Bad-sector → filename impact** – join a scan or image map with a FAT salvage plan to name every file that owns damaged bytes, with per-file overlap offsets, `intact`/`slow`/`damaged`/`destroyed` states and an unassigned-byte count for metadata-only damage.
 - **Recovery by filetype** – read-only signature survey for JPEG, PNG, PDF,
   ZIP/OOXML and GIF, with per-type counts, complete/unclosed sizes, and an
   estimate of destination space (payload + 5% + 1 MiB). Extraction writes only
@@ -129,6 +131,7 @@ Start at [docs/README.md](docs/README.md):
 - [CLI reference](docs/cli.md)
 - [Recovery: types, estimates, limits](docs/recovery.md)
 - [FAT salvage: export first](docs/fat-salvage.md)
+- [Forensics: partitions and file impact](docs/forensics.md)
 - [Platform support matrix](docs/platforms.md)
 - [Linux build and packaging](docs/linux-build.md)
 - [Recovering media on another PC over the network](docs/network-recovery.md)

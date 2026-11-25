@@ -21,6 +21,8 @@ sectorscope/
 │   │       ├── space.rs       # export space preflight and blockers
 │   │       ├── image.rs       # offset-preserving imaging, map, resume, rate limit
 │   │       ├── fat.rs         # FAT12/16/32 parser, salvage plan, verified export
+│   │       ├── impact.rs      # bad/slow media ranges → named FAT files
+│   │       ├── partition.rs   # read-only MBR/GPT/extended-chain forensics
 │   │       ├── carve.rs       # signature survey, extraction, manifests
 │   │       ├── safety.rs      # destination/root/mount/confirmation guards
 │   │       └── report.rs      # report paths + atomic JSON read/write
@@ -144,6 +146,24 @@ works from the exported tree. The source is opened read-only; every byte lands
 in the destination. A manifest written after each file makes an interrupted
 multi-hour export resumable: verified files are skipped on the next run.
 
+## Data flow: forensics
+
+```
+partition::inspect                        impact::from_plan
+  sector 0 → MBR slots / 0x55AA             scan.bad_ranges / slow_ranges  ─┐
+  extended EBR chain → logicals              or image_map.bad_ranges       ├─► MediaSpan[]
+  LBA 1 → GPT header + entries CRC32        fat::SalvagePlan.entries       │
+  last LBA → backup GPT                     └─ cluster runs ───────────────┘
+  layout → gaps / overlaps / out-of-range              │
+        │                                              ▼
+        └──────── PartitionReport               ImpactReport per file
+```
+
+Both reports are pure descriptions. `partition` never writes the table;
+`impact` never opens the filesystem again when a saved plan is supplied. An
+unassigned bad byte count separates media damage that hit user data from damage
+that only hit metadata or free space.
+
 ## Data flow: recovery
 
 ```
@@ -174,6 +194,7 @@ is not on the same physical disk as the source, and has enough free space.
 | Check worker | one fsck/repair subprocess |
 | Hex worker | one bounded read-only dump window (maximum 1 MiB) |
 | Triage worker | SMART + optional scan/check, then classification and history append |
+| Forensics worker | partition-table parse, or a salvage-plan join for file impact |
 
 Cancellation is cooperative: the scan checks the flag between chunks, so it
 stops within one I/O chunk rather than killing a syscall.

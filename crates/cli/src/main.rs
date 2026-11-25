@@ -13,6 +13,8 @@ use sectorscope_core::fs::{self, RepairAuthority};
 use sectorscope_core::hex::{self, FindReport, FindRequest, HexDump, HexRequest, HexRow};
 use sectorscope_core::history;
 use sectorscope_core::image::{self, ImageOptions};
+use sectorscope_core::impact::{self, ImpactOptions, MediaSpan};
+use sectorscope_core::partition;
 use sectorscope_core::progress::{self, Stage};
 use sectorscope_core::report;
 use sectorscope_core::safety;
@@ -129,6 +131,39 @@ enum Commands {
         /// Save the plan/structure JSON to this path
         #[arg(long)]
         plan: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect MBR/GPT partition tables, including extended chains and backups
+    Partitions {
+        target: String,
+        /// Save the full JSON report to this path
+        #[arg(long)]
+        report: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Map bad/slow media ranges onto named files from a FAT salvage plan
+    Impact {
+        target: String,
+        /// Scan report to take bad and slow ranges from
+        #[arg(long)]
+        scan: Option<PathBuf>,
+        /// Image map to take bad ranges from
+        #[arg(long)]
+        image_map: Option<PathBuf>,
+        /// Reuse a saved salvage plan instead of reading the filesystem
+        #[arg(long)]
+        salvage_plan: Option<PathBuf>,
+        /// Ignore slow ranges (only unreadable ranges count)
+        #[arg(long)]
+        no_slow: bool,
+        /// Include files with no bad or slow bytes
+        #[arg(long)]
+        intact: bool,
+        /// Save the full JSON report to this path
+        #[arg(long)]
+        report: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -344,6 +379,31 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             !no_verify,
             !no_resume,
             plan,
+            json,
+            cancel,
+        ),
+        Commands::Partitions {
+            target,
+            report,
+            json,
+        } => cmd_partitions(&target, report, json),
+        Commands::Impact {
+            target,
+            scan,
+            image_map,
+            salvage_plan,
+            no_slow,
+            intact,
+            report,
+            json,
+        } => cmd_impact(
+            &target,
+            scan.as_deref(),
+            image_map.as_deref(),
+            salvage_plan.as_deref(),
+            !no_slow,
+            intact,
+            report,
             json,
             cancel,
         ),
@@ -1085,6 +1145,244 @@ fn hex_offset_digits(max_offset: u64) -> usize {
         needed += 1;
     }
     needed.max(8)
+}
+
+fn cmd_partitions(target_path: &str, report_path: Option<PathBuf>, json: bool) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let report = partition::inspect(&target)
+        .with_context(|| format!("reading the partition table of {}", target.path.display()))?;
+    if let Some(path) = report_path {
+        report::write_json(&path, &report)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_partition_report(&report);
+    }
+    Ok(0)
+}
+
+fn print_partition_report(report: &partition::PartitionReport) {
+    println!(
+        "Partition table: {} ({} logical sector)",
+        report.scheme.label(),
+        util::human_bytes(report.sector_size)
+    );
+    println!("  Source:      {}", report.target.path.display());
+    if let Some(mbr) = &report.mbr {
+        println!(
+            "  MBR:         signature {}, protective {}, {} logical partition(s)",
+            if mbr.signature_ok { "ok" } else { "missing" },
+            if mbr.protective { "yes" } else { "no" },
+            mbr.logical_partitions
+        );
+    }
+    if let Some(gpt) = &report.gpt {
+        println!(
+            "  GPT:         primary {}, backup {}, entries {}/{} ({} B each)",
+            if gpt.primary_valid { "ok" } else { "invalid" },
+            if gpt.backup_valid { "ok" } else { "invalid" },
+            gpt.entries_count.min(partition::MAX_GPT_ENTRIES as u32),
+            gpt.entries_count,
+            gpt.entry_size
+        );
+        println!(
+            "  Header CRC:  {}  entries CRC: {}",
+            if gpt.header_crc_ok { "ok" } else { "MISMATCH" },
+            if gpt.entries_crc_ok { "ok" } else { "MISMATCH" }
+        );
+        println!("  Disk GUID:   {}", gpt.disk_guid);
+        if gpt.used_backup {
+            println!("  note: the backup GPT header was used");
+        }
+    }
+    println!();
+    if report.entries.is_empty() {
+        println!("No partitions declared.");
+    } else {
+        println!(
+            "{:<11} {:<22} {:>12} {:>10} {:>10}  {}",
+            "SLOT", "TYPE", "START", "SECTORS", "SIZE", "NAME/FLAGS"
+        );
+        for entry in &report.entries {
+            let mut extra = entry.name.clone().unwrap_or_default();
+            if !entry.flags.is_empty() {
+                if !extra.is_empty() {
+                    extra.push(' ');
+                }
+                extra.push('[');
+                extra.push_str(&entry.flags.join(","));
+                extra.push(']');
+            }
+            println!(
+                "{:<11} {:<22} {:>12} {:>10} {:>10}  {}",
+                entry.slot,
+                entry.type_label,
+                entry.start_lba,
+                entry.sectors,
+                util::human_bytes(entry.length),
+                extra
+            );
+        }
+    }
+    if !report.gaps.is_empty() {
+        println!();
+        println!("Gaps (>= 1 MiB, first {}):", report.gaps.len());
+        for gap in &report.gaps {
+            println!(
+                "  0x{:012x}  {}",
+                gap.offset,
+                util::human_bytes(gap.length)
+            );
+        }
+    }
+    for warning in &report.warnings {
+        println!("warning: {warning}");
+    }
+    for note in &report.notes {
+        println!("note: {note}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_impact(
+    target_path: &str,
+    scan_path: Option<&Path>,
+    image_map_path: Option<&Path>,
+    salvage_plan_path: Option<&Path>,
+    include_slow: bool,
+    include_intact: bool,
+    report_path: Option<PathBuf>,
+    json: bool,
+    cancel: &AtomicBool,
+) -> Result<i32> {
+    if scan_path.is_none() && image_map_path.is_none() {
+        bail!("supply --scan FILE and/or --image-map FILE so there are ranges to map");
+    }
+    let target = inspect(target_path)?;
+    safety::require_source_access(&target).map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    let mut spans: Vec<MediaSpan> = Vec::new();
+    let mut sources = Vec::new();
+    if let Some(path) = scan_path {
+        let scan: ScanReport = report::load_json(path)
+            .with_context(|| format!("reading scan report {}", path.display()))?;
+        if scan.target.path != target.path {
+            eprintln!(
+                "warning: scan report is for {}, but the target is {}",
+                scan.target.path.display(),
+                target.path.display()
+            );
+        }
+        spans.extend(impact::spans_from_scan(&scan, include_slow));
+        sources.push(format!("scan {}", path.display()));
+    }
+    if let Some(path) = image_map_path {
+        let map: image::ImageMap = report::load_json(path)
+            .with_context(|| format!("reading image map {}", path.display()))?;
+        if map.source.path != target.path {
+            eprintln!(
+                "warning: image map is for {}, but the target is {}",
+                map.source.path.display(),
+                target.path.display()
+            );
+        }
+        spans.extend(impact::spans_from_image_map(&map));
+        sources.push(format!("image map {}", path.display()));
+    }
+    spans.sort_by_key(|span| span.offset);
+
+    let plan = if let Some(path) = salvage_plan_path {
+        report::load_json::<fat::SalvagePlan>(path)
+            .with_context(|| format!("reading salvage plan {}", path.display()))?
+    } else {
+        let options = SalvageOptions {
+            destination: PathBuf::from("."),
+            ..Default::default()
+        };
+        let mut progress = Progress::new(json);
+        let plan = fat::plan(&target, &options, cancel, |snapshot| progress.salvage(snapshot));
+        progress.finish();
+        match plan {
+            Ok(plan) => plan,
+            Err(fat::FatError::NotFat(message)) => bail!(
+                "{message}. Pass --salvage-plan FILE for a saved plan, or image the source and \
+                 use a filesystem-specific tool."
+            ),
+            Err(error) => return Err(anyhow::anyhow!("building the salvage plan failed: {error}")),
+        }
+    };
+    if plan.target.path != target.path {
+        eprintln!(
+            "warning: salvage plan is for {}, but the target is {}",
+            plan.target.path.display(),
+            target.path.display()
+        );
+    }
+
+    let options = ImpactOptions {
+        include_slow,
+        include_intact,
+    };
+    let report = impact::from_plan(&plan, &spans, &options);
+    if let Some(path) = report_path {
+        report::write_json(&path, &report)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_impact_report(&report, &sources);
+    }
+    Ok(if report.bad_files > 0 { 1 } else { 0 })
+}
+
+fn print_impact_report(report: &impact::ImpactReport, sources: &[String]) {
+    println!("Media impact on files");
+    println!("  Source:      {}", report.source.path.display());
+    println!("  Filesystem:  {}", report.filesystem);
+    println!("  Evidence:    {}", sources.join(", "));
+    println!(
+        "  Bad ranges:  {} in {} file(s), {} unassigned",
+        util::human_bytes(report.bad_bytes),
+        report.bad_files,
+        util::human_bytes(report.unassigned_bad_bytes)
+    );
+    if report.options.include_slow {
+        println!(
+            "  Slow ranges: {} in {} file(s), {} unassigned",
+            util::human_bytes(report.slow_bytes),
+            report.slow_files,
+            util::human_bytes(report.unassigned_slow_bytes)
+        );
+    }
+    println!();
+    if report.files.is_empty() {
+        println!("No file is touched by a bad range.");
+    } else {
+        println!(
+            "{:<10} {:<7} {:>10} {:>10} {:>10}  {}",
+            "STATE", "KIND", "BAD", "SLOW", "SIZE", "PATH"
+        );
+        for file in report.files.iter().take(200) {
+            println!(
+                "{:<10} {:<7} {:>10} {:>10} {:>10}  {}",
+                file.state.label(),
+                file.kind.label(),
+                util::human_bytes(file.bad_bytes),
+                util::human_bytes(file.slow_bytes),
+                util::human_bytes(file.declared_size),
+                file.path
+            );
+        }
+        if report.files.len() > 200 {
+            println!("  … {} more; use --json for the full list", report.files.len() - 200);
+        }
+    }
+    for note in &report.notes {
+        println!("note: {note}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

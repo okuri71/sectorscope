@@ -147,6 +147,44 @@ Exit code `3` means the destination cannot hold the image; nothing is written.
 Interrupted runs resume from the map with the same command. See
 [image.md](image.md).
 
+### `partitions <target>`
+
+Describe the MBR, extended-partition chain and GPT (primary and backup headers,
+CRC32, entries, UTF-16 names) without editing anything.
+
+```sh
+sectorscope-cli partitions /dev/sdb
+sectorscope-cli partitions disk.img --json --report partitions.json
+```
+
+Warnings cover missing signatures, bad header/entries CRCs, a partition that
+extends past the end of the target, and overlapping ranges. Gaps of at least
+1 MiB are listed. See [forensics.md](forensics.md).
+
+### `impact <target>`
+
+Join bad/slow media ranges with the files that own them, using a FAT salvage
+plan.
+
+```sh
+sectorscope-cli impact /dev/sdb1 --scan scan.json --salvage-plan plan.json
+sectorscope-cli impact disk.img --image-map disk.img.map.json
+sectorscope-cli impact /dev/sdb1 --scan scan.json --no-slow --intact
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--scan FILE` | Take bad and slow ranges from a scan report |
+| `--image-map FILE` | Take bad ranges from an image map |
+| `--salvage-plan FILE` | Reuse a saved plan instead of reading the filesystem |
+| `--no-slow` | Count unreadable ranges only |
+| `--intact` | Include files with no bad or slow bytes |
+| `--report FILE` | Save the full JSON report |
+| `--json` | Print the report as JSON |
+
+Exit code `1` means at least one file is affected. See
+[forensics.md](forensics.md).
+
 ### `salvage <target> --dest DIR`
 
 Plan and export a FAT12/16/32 filesystem from a device or image, export-first.

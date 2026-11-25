@@ -40,6 +40,8 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 31 | Recover deleted and orphaned FAT entries | Done | Deleted `0xE5` entries, VFAT LFN, fragmented chains, lost chains, overwritten/partial states |
 | 32 | Crash-safe, resumable export | Done | Per-file `.part` + `fsync` + rename, CRC32 read-back, atomic manifest checkpoints, verified-file skip |
 | 33 | Find text/strings in raw bytes | Done | `hex::find` bounded literal or printable-run search; CLI `hex --find`/`--strings`; GUI finder with jump-to-offset |
+| 34 | Partition-table forensics | Done | `core/partition.rs` MBR + extended EBR chain + GPT primary/backup, CRC32, GUID labels, gaps/overlaps/hidden flags; CLI `partitions`; GUI **Forensics** tab; see `forensics.md` |
+| 35 | Map bad sectors to affected filenames | Done (FAT) | `core/impact.rs` joins scan/image-map ranges with salvage-plan cluster runs, per-file hit offsets and `intact`/`slow`/`damaged`/`destroyed`; CLI `impact`; GUI **Forensics** tab |
 
 ## Notes on the honest gaps
 

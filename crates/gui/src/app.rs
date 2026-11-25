@@ -15,6 +15,8 @@ use sectorscope_core::fat::{
 use sectorscope_core::fs::{self, CheckOutcome, FsInfo, RepairAuthority};
 use sectorscope_core::hex::{self, FindProgress, FindReport, FindRequest, HexDump, HexRequest};
 use sectorscope_core::history;
+use sectorscope_core::impact::{self, ImpactOptions, ImpactReport, MediaSpan};
+use sectorscope_core::partition::{self, PartitionReport};
 use sectorscope_core::report;
 use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
 use sectorscope_core::smart::{self, HealthAssessment, HealthGrade, SmartInfo};
@@ -37,6 +39,7 @@ enum Tab {
     Triage,
     Scan,
     Hex,
+    Forensics,
     Salvage,
     Recover,
     Check,
@@ -214,6 +217,38 @@ impl Default for SalvageUi {
     }
 }
 
+struct ForensicsUi {
+    partitions_running: bool,
+    partitions_rx: Option<Receiver<Result<PartitionReport, String>>>,
+    partition_report: Option<PartitionReport>,
+    partition_error: Option<String>,
+    impact_running: bool,
+    impact_cancel: Arc<AtomicBool>,
+    impact_rx: Option<Receiver<Result<ImpactReport, String>>>,
+    impact_report: Option<ImpactReport>,
+    impact_error: Option<String>,
+    include_slow: bool,
+    include_intact: bool,
+}
+
+impl Default for ForensicsUi {
+    fn default() -> Self {
+        Self {
+            partitions_running: false,
+            partitions_rx: None,
+            partition_report: None,
+            partition_error: None,
+            impact_running: false,
+            impact_cancel: Arc::new(AtomicBool::new(false)),
+            impact_rx: None,
+            impact_report: None,
+            impact_error: None,
+            include_slow: true,
+            include_intact: false,
+        }
+    }
+}
+
 struct CheckUi {
     use_repair: bool,
     running: bool,
@@ -339,6 +374,7 @@ pub struct SectorScopeApp {
     health_scan: HealthUi,
     triage: TriageUi,
     scan: ScanUi,
+    forensics: ForensicsUi,
     salvage: SalvageUi,
     recovery: RecoveryUi,
     check: CheckUi,
@@ -363,6 +399,7 @@ impl Default for SectorScopeApp {
             health_scan: HealthUi::default(),
             triage: TriageUi::default(),
             scan: ScanUi::default(),
+            forensics: ForensicsUi::default(),
             salvage: SalvageUi::default(),
             recovery: RecoveryUi::default(),
             check: CheckUi::default(),
@@ -457,6 +494,11 @@ impl SectorScopeApp {
         self.hex.find_rx = None;
         self.triage.running = false;
         self.triage.rx = None;
+        self.forensics.impact_cancel.store(true, Ordering::SeqCst);
+        self.forensics.partitions_running = false;
+        self.forensics.partitions_rx = None;
+        self.forensics.impact_running = false;
+        self.forensics.impact_rx = None;
     }
 
     fn select_target(&mut self, target: TargetInfo) {
@@ -471,6 +513,10 @@ impl SectorScopeApp {
         self.scan.report = None;
         self.scan.report_path = None;
         self.scan.error = None;
+        self.forensics.partition_report = None;
+        self.forensics.partition_error = None;
+        self.forensics.impact_report = None;
+        self.forensics.impact_error = None;
         self.salvage.plan = None;
         self.salvage.report = None;
         self.salvage.snapshot = None;
@@ -603,6 +649,183 @@ impl SectorScopeApp {
             if self.scan.running {
                 self.scan.running = false;
                 self.scan.error = Some("scan worker stopped unexpectedly".to_string());
+            }
+        }
+    }
+
+    fn start_partition_inspect(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if target.is_block_device() && !util::is_root() {
+            self.forensics.partition_error = Some(
+                "Raw block-device access needs root. Use an image file or launch with sudo."
+                    .to_string(),
+            );
+            return;
+        }
+        self.forensics.partitions_running = true;
+        self.forensics.partition_report = None;
+        self.forensics.partition_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.forensics.partitions_rx = Some(rx);
+        self.log("Reading the partition table (read-only)…");
+        std::thread::spawn(move || {
+            let result = partition::inspect(&target).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn start_impact(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if target.is_block_device() && !util::is_root() {
+            self.forensics.impact_error = Some(
+                "Raw block-device access needs root. Use an image file or launch with sudo."
+                    .to_string(),
+            );
+            return;
+        }
+        let include_slow = self.forensics.include_slow;
+
+        let mut spans: Vec<MediaSpan> = Vec::new();
+        let mut evidence = Vec::new();
+        if let Some(scan) = &self.scan.report {
+            if scan.target.path == target.path {
+                spans.extend(impact::spans_from_scan(scan, include_slow));
+                evidence.push("the last surface scan".to_string());
+            }
+        }
+        if spans.is_empty() {
+            let map_path = PathBuf::from(format!("{}.map.json", target.path.display()));
+            if map_path.is_file() {
+                match report::load_json::<sectorscope_core::image::ImageMap>(&map_path) {
+                    Ok(map) => {
+                        spans.extend(impact::spans_from_image_map(&map));
+                        evidence.push(format!("image map {}", map_path.display()));
+                    }
+                    Err(error) => {
+                        self.forensics.impact_error = Some(format!(
+                            "could not read the image map {}: {error}",
+                            map_path.display()
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+        if spans.is_empty() {
+            self.forensics.impact_error = Some(
+                "No bad ranges are known yet. Run a surface scan first, or image the source so a \
+                 map file exists next to it."
+                    .to_string(),
+            );
+            return;
+        }
+
+        let options = ImpactOptions {
+            include_slow,
+            include_intact: self.forensics.include_intact,
+        };
+        let plan = self
+            .salvage
+            .plan
+            .clone()
+            .filter(|plan| plan.target.path == target.path);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.forensics.impact_cancel = cancel.clone();
+        self.forensics.impact_running = true;
+        self.forensics.impact_report = None;
+        self.forensics.impact_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.forensics.impact_rx = Some(rx);
+        self.log(format!(
+            "Mapping {} media range(s) onto files using {}…",
+            spans.len(),
+            evidence.join(" and ")
+        ));
+        std::thread::spawn(move || {
+            let plan = match plan {
+                Some(plan) => Ok(plan),
+                None => fat::plan(
+                    &target,
+                    &SalvageOptions {
+                        destination: PathBuf::from("."),
+                        ..Default::default()
+                    },
+                    &cancel,
+                    |_| {},
+                )
+                .map_err(|error| error.to_string()),
+            };
+            let result = plan
+                .map(|plan| impact::from_plan(&plan, &spans, &options))
+                .map_err(|error| {
+                    format!(
+                        "{error}. A saved plan can be supplied from the FAT salvage tab after it is built."
+                    )
+                });
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_forensics(&mut self) {
+        if let Some(rx) = &self.forensics.partitions_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.forensics.partitions_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.log(format!(
+                                "Partition table: {} with {} partition(s).",
+                                report.scheme.label(),
+                                report.entries.len()
+                            ));
+                            self.forensics.partition_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.log(format!("Partition inspection failed: {error}"));
+                            self.forensics.partition_error = Some(error);
+                        }
+                    }
+                    self.forensics.partitions_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.forensics.partitions_running = false;
+                    self.forensics.partitions_rx = None;
+                    self.forensics.partition_error =
+                        Some("partition worker stopped unexpectedly".to_string());
+                }
+            }
+        }
+        if let Some(rx) = &self.forensics.impact_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.forensics.impact_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.log(format!(
+                                "Impact: {} file(s) damaged, {} slow, {} unassigned bad byte(s).",
+                                report.bad_files, report.slow_files, report.unassigned_bad_bytes
+                            ));
+                            self.forensics.impact_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.log(format!("Impact mapping failed: {error}"));
+                            self.forensics.impact_error = Some(error);
+                        }
+                    }
+                    self.forensics.impact_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.forensics.impact_running = false;
+                    self.forensics.impact_rx = None;
+                    self.forensics.impact_error =
+                        Some("impact worker stopped unexpectedly".to_string());
+                }
             }
         }
     }
@@ -1277,6 +1500,7 @@ impl SectorScopeApp {
         self.poll_health();
         self.poll_triage();
         self.poll_scan();
+        self.poll_forensics();
         self.poll_salvage();
         self.poll_recovery();
         self.poll_check();
@@ -1286,6 +1510,8 @@ impl SectorScopeApp {
             || self.health_scan.running
             || self.triage.running
             || self.scan.running
+            || self.forensics.partitions_running
+            || self.forensics.impact_running
             || self.salvage.running
             || self.recovery.running
             || self.check.running
@@ -1652,7 +1878,7 @@ impl SectorScopeApp {
         egui::TopBottomPanel::top("top")
             .exact_height(48.0)
             .show(ctx, |ui| {
-                let compact = ui.available_width() < 1180.0;
+                let compact = ui.available_width() < 1420.0;
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new("SectorScope")
@@ -1680,6 +1906,11 @@ impl SectorScopeApp {
                         &mut self.tab,
                         Tab::Hex,
                         if compact { "Hex" } else { "Hex / ASCII" },
+                    );
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Forensics,
+                        if compact { "Forensic" } else { "Forensics" },
                     );
                     ui.selectable_value(
                         &mut self.tab,
@@ -3234,6 +3465,294 @@ impl SectorScopeApp {
         }
     }
 
+    fn forensics_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.target.clone() else {
+            self.welcome(ui);
+            return;
+        };
+        let mut inspect = false;
+        let mut map_impact = false;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+        card(ui, "Partition-table forensics", |ui| {
+            ui.label(
+                "Describes the MBR, extended-partition chain and GPT headers exactly as found, \
+                 including the backup header and CRC validity. Gaps and overlaps are reported, \
+                 but the table is never edited.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.forensics.partitions_running,
+                        egui::Button::new(
+                            RichText::new("Inspect partition table")
+                                .strong()
+                                .color(Color32::BLACK),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    inspect = true;
+                }
+                if self.forensics.partitions_running {
+                    ui.spinner();
+                    ui.label(RichText::new("reading…").small().color(MUTED));
+                }
+            });
+            if let Some(error) = &self.forensics.partition_error {
+                ui.label(RichText::new(error).color(RED));
+            }
+        });
+
+        if let Some(report) = &self.forensics.partition_report {
+            card(ui, "Declared layout", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, report.scheme.label(), ACCENT);
+                    if let Some(mbr) = &report.mbr {
+                        ui.label(format!(
+                            "MBR signature {}",
+                            if mbr.signature_ok { "ok" } else { "missing" }
+                        ));
+                        if mbr.protective {
+                            badge(ui, "protective", GREEN);
+                        }
+                        if mbr.logical_partitions > 0 {
+                            ui.label(format!("{} logical", mbr.logical_partitions));
+                        }
+                    }
+                    if let Some(gpt) = &report.gpt {
+                        badge(
+                            ui,
+                            if gpt.primary_valid {
+                                "primary GPT ok"
+                            } else {
+                                "primary GPT invalid"
+                            },
+                            if gpt.primary_valid { GREEN } else { RED },
+                        );
+                        badge(
+                            ui,
+                            if gpt.backup_valid {
+                                "backup GPT ok"
+                            } else {
+                                "backup GPT invalid"
+                            },
+                            if gpt.backup_valid { GREEN } else { RED },
+                        );
+                        ui.label(format!(
+                            "header CRC {}, entries CRC {}",
+                            if gpt.header_crc_ok { "ok" } else { "mismatch" },
+                            if gpt.entries_crc_ok { "ok" } else { "mismatch" }
+                        ));
+                    }
+                });
+                if let Some(gpt) = &report.gpt {
+                    ui.label(
+                        RichText::new(format!(
+                            "Disk GUID {} • usable LBA {}..={} • {} entries of {} B",
+                            gpt.disk_guid,
+                            gpt.first_usable_lba,
+                            gpt.last_usable_lba,
+                            gpt.entries_count,
+                            gpt.entry_size
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                }
+                ui.add_space(6.0);
+                if report.entries.is_empty() {
+                    ui.label("No partitions are declared.");
+                } else {
+                    egui::Grid::new("partition_entries")
+                        .num_columns(7)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("SLOT").small().strong());
+                            ui.label(RichText::new("TYPE").small().strong());
+                            ui.label(RichText::new("START").small().strong());
+                            ui.label(RichText::new("SECTORS").small().strong());
+                            ui.label(RichText::new("SIZE").small().strong());
+                            ui.label(RichText::new("NAME").small().strong());
+                            ui.label(RichText::new("FLAGS").small().strong());
+                            ui.end_row();
+                            for entry in &report.entries {
+                                ui.label(&entry.slot);
+                                ui.label(&entry.type_label);
+                                ui.label(entry.start_lba.to_string());
+                                ui.label(entry.sectors.to_string());
+                                ui.label(util::human_bytes(entry.length));
+                                ui.label(entry.name.clone().unwrap_or_default());
+                                ui.label(
+                                    RichText::new(entry.flags.join(",")).small().color(MUTED),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
+                if !report.gaps.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Gaps (>= 1 MiB, first {}):",
+                            report.gaps.len()
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                    for gap in report.gaps.iter().take(8) {
+                        ui.label(
+                            RichText::new(format!(
+                                "0x{:012x}  {}",
+                                gap.offset,
+                                util::human_bytes(gap.length)
+                            ))
+                            .small()
+                            .color(MUTED),
+                        );
+                    }
+                }
+            });
+        }
+
+        card(ui, "Bad-sector to file impact", |ui| {
+            ui.label(
+                "Joins the bad (and optionally slow) ranges from the last surface scan or an image \
+                 map with the cluster runs in a FAT salvage plan, so each damaged file is named.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.forensics.include_slow, "Include slow ranges");
+                ui.checkbox(&mut self.forensics.include_intact, "Include intact files");
+                if ui
+                    .add_enabled(
+                        !self.forensics.impact_running,
+                        egui::Button::new("Map damage to files"),
+                    )
+                    .clicked()
+                {
+                    map_impact = true;
+                }
+                if self.forensics.impact_running {
+                    ui.spinner();
+                    if ui.button("Stop").clicked() {
+                        self.forensics.impact_cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Evidence: {}",
+                    if self
+                        .scan
+                        .report
+                        .as_ref()
+                        .map(|scan| scan.target.path == target.path)
+                        .unwrap_or(false)
+                    {
+                        match self.scan.report_path.as_ref() {
+                            Some(path) => format!("last scan (saved to {})", path.display()),
+                            None => "last scan (in memory)".to_string(),
+                        }
+                    } else {
+                        let map_path =
+                            PathBuf::from(format!("{}.map.json", target.path.display()));
+                        if map_path.is_file() {
+                            format!("image map {}", map_path.display())
+                        } else {
+                            "none yet — run a surface scan, or image the source so a map file \
+                             exists next to it"
+                                .to_string()
+                        }
+                    }
+                ))
+                .small()
+                .color(MUTED),
+            );
+            if let Some(error) = &self.forensics.impact_error {
+                ui.label(RichText::new(error).color(RED));
+            }
+        });
+
+        if let Some(report) = &self.forensics.impact_report {
+            card(ui, "Files touched by damaged media", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} bad", util::human_bytes(report.bad_bytes)))
+                            .color(RED)
+                            .strong(),
+                    );
+                    ui.label(format!("in {} file(s)", report.bad_files));
+                    ui.label(format!(
+                        "• {} unassigned",
+                        util::human_bytes(report.unassigned_bad_bytes)
+                    ));
+                    if report.options.include_slow {
+                        ui.label(
+                            RichText::new(format!(
+                                "• {} slow in {} file(s)",
+                                util::human_bytes(report.slow_bytes),
+                                report.slow_files
+                            ))
+                            .color(YELLOW),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!("• filesystem {}", report.filesystem))
+                            .small()
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(6.0);
+                if report.files.is_empty() {
+                    ui.label("No file owns a bad range.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("impact_files")
+                                .num_columns(5)
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("STATE").small().strong());
+                                    ui.label(RichText::new("BAD").small().strong());
+                                    ui.label(RichText::new("SLOW").small().strong());
+                                    ui.label(RichText::new("SIZE").small().strong());
+                                    ui.label(RichText::new("PATH").small().strong());
+                                    ui.end_row();
+                                    for file in &report.files {
+                                        ui.label(
+                                            RichText::new(file.state.label())
+                                                .color(impact_color(file.state))
+                                                .strong(),
+                                        );
+                                        ui.label(util::human_bytes(file.bad_bytes));
+                                        ui.label(util::human_bytes(file.slow_bytes));
+                                        ui.label(util::human_bytes(file.declared_size));
+                                        ui.label(&file.path);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+                for note in &report.notes {
+                    ui.label(RichText::new(note).small().color(MUTED));
+                }
+            });
+        }
+            });
+
+        if inspect {
+            self.start_partition_inspect();
+        }
+        if map_impact {
+            self.start_impact();
+        }
+    }
+
     fn salvage_tab(&mut self, ui: &mut egui::Ui) {
         let Some(_target) = self.target.clone() else {
             self.welcome(ui);
@@ -3932,6 +4451,7 @@ impl eframe::App for SectorScopeApp {
                 Tab::Triage => self.triage_tab(ui),
                 Tab::Scan => self.scan_tab(ui),
                 Tab::Hex => self.hex_tab(ui),
+                Tab::Forensics => self.forensics_tab(ui),
                 Tab::Salvage => self.salvage_tab(ui),
                 Tab::Recover => self.recovery_tab(ui),
                 Tab::Check => self.check_tab(ui),
@@ -4004,6 +4524,16 @@ fn grade_color(grade: HealthGrade) -> Color32 {
         HealthGrade::Warning => ORANGE,
         HealthGrade::Critical => RED,
         HealthGrade::Unknown => MUTED,
+    }
+}
+
+fn impact_color(state: sectorscope_core::impact::ImpactState) -> Color32 {
+    use sectorscope_core::impact::ImpactState;
+    match state {
+        ImpactState::Intact => GREEN,
+        ImpactState::Slow => YELLOW,
+        ImpactState::Damaged => ORANGE,
+        ImpactState::Destroyed => RED,
     }
 }
 

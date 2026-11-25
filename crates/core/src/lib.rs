@@ -16,6 +16,8 @@ pub mod fs;
 pub mod hex;
 pub mod history;
 pub mod image;
+pub mod impact;
+pub mod partition;
 pub mod progress;
 pub mod report;
 pub mod safety;
