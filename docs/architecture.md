@@ -23,6 +23,7 @@ sectorscope/
 │   │       ├── fat.rs         # FAT12/16/32 parser, salvage plan, verified export
 │   │       ├── impact.rs      # bad/slow media ranges → named FAT files
 │   │       ├── partition.rs   # read-only MBR/GPT/extended-chain forensics
+│   │       ├── evidence.rs    # checksummed evidence bundles + README/index
 │   │       ├── carve.rs       # signature survey, extraction, manifests
 │   │       ├── safety.rs      # destination/root/mount/confirmation guards
 │   │       └── report.rs      # report paths + atomic JSON read/write
@@ -164,6 +165,28 @@ Both reports are pure descriptions. `partition` never writes the table;
 unassigned bad byte count separates media damage that hit user data from damage
 that only hit metadata or free space.
 
+## Data flow: verification and evidence
+
+```
+exported tree + manifest
+        │
+        ▼
+fat::verify_export ──► VerifyReport (size + CRC32 per file)
+        │
+        ├───────────────┐
+        ▼               ▼
+   CLI `verify`     evidence::collect
+                          │  copy through .part → fsync → rename
+                          │  CRC32 every copy
+                          ▼
+                    bundle/README.md + bundle/sectorscope-evidence.json
+```
+
+`verify_export` reads only the destination. `evidence::collect` reads every
+source read-only, tolerates missing artifacts as warnings, and writes the index
+and README last. The GUI re-verifies from the **FAT salvage** tab and collects
+from the **Forensics** tab.
+
 ## Data flow: recovery
 
 ```
@@ -195,6 +218,9 @@ is not on the same physical disk as the source, and has enough free space.
 | Hex worker | one bounded read-only dump window (maximum 1 MiB) |
 | Triage worker | SMART + optional scan/check, then classification and history append |
 | Forensics worker | partition-table parse, or a salvage-plan join for file impact |
+| Verify worker | re-check an exported tree against its manifest |
+| Evidence worker | copy reports into a bundle, hash and index them |
+| Contact-sheet worker | decode recovered images into thumbnails |
 
 Cancellation is cooperative: the scan checks the flag between chunks, so it
 stops within one I/O chunk rather than killing a syscall.

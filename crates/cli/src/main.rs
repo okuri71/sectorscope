@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use sectorscope_core::carve::{self, FileKind, RecoveryOptions};
 use sectorscope_core::device::{self, TargetInfo};
+use sectorscope_core::evidence::{self, EvidenceKind, EvidenceSource};
 use sectorscope_core::fat::{self, EntryState, SalvageOptions};
 use sectorscope_core::fs::{self, RepairAuthority};
 use sectorscope_core::hex::{self, FindReport, FindRequest, HexDump, HexRequest, HexRow};
@@ -162,6 +163,58 @@ enum Commands {
         #[arg(long)]
         intact: bool,
         /// Save the full JSON report to this path
+        #[arg(long)]
+        report: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-check an exported FAT tree against its recorded manifest
+    Verify {
+        /// Manifest written by `salvage --export`
+        manifest: PathBuf,
+        /// Save the full JSON report to this path
+        #[arg(long)]
+        report: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Collect reports into a checksummed evidence bundle
+    Evidence {
+        target: String,
+        /// Destination folder for the bundle
+        #[arg(long)]
+        dest: PathBuf,
+        /// Surface-scan report(s)
+        #[arg(long)]
+        scan: Vec<PathBuf>,
+        /// Image map file(s)
+        #[arg(long)]
+        image_map: Vec<PathBuf>,
+        /// Partition report(s)
+        #[arg(long)]
+        partitions: Vec<PathBuf>,
+        /// Salvage plan(s)
+        #[arg(long)]
+        salvage_plan: Vec<PathBuf>,
+        /// Salvage manifest(s)
+        #[arg(long)]
+        salvage_manifest: Vec<PathBuf>,
+        /// Impact report(s)
+        #[arg(long)]
+        impact: Vec<PathBuf>,
+        /// Triage report(s)
+        #[arg(long)]
+        triage: Vec<PathBuf>,
+        /// Export-verification report(s)
+        #[arg(long)]
+        verify: Vec<PathBuf>,
+        /// SMART snapshot(s)
+        #[arg(long)]
+        smart: Vec<PathBuf>,
+        /// Any other artifact to include
+        #[arg(long)]
+        extra: Vec<PathBuf>,
+        /// Save a copy of the bundle index to this path
         #[arg(long)]
         report: Option<PathBuf>,
         #[arg(long)]
@@ -406,6 +459,42 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             report,
             json,
             cancel,
+        ),
+        Commands::Verify {
+            manifest,
+            report,
+            json,
+        } => cmd_verify(&manifest, report, json),
+        Commands::Evidence {
+            target,
+            dest,
+            scan,
+            image_map,
+            partitions,
+            salvage_plan,
+            salvage_manifest,
+            impact,
+            triage,
+            verify,
+            smart,
+            extra,
+            report,
+            json,
+        } => cmd_evidence(
+            &target,
+            &dest,
+            &scan,
+            &image_map,
+            &partitions,
+            &salvage_plan,
+            &salvage_manifest,
+            &impact,
+            &triage,
+            &verify,
+            &smart,
+            &extra,
+            report,
+            json,
         ),
         Commands::Image {
             target,
@@ -1336,6 +1425,139 @@ fn cmd_impact(
         print_impact_report(&report, &sources);
     }
     Ok(if report.bad_files > 0 { 1 } else { 0 })
+}
+
+fn cmd_verify(manifest: &Path, report_path: Option<PathBuf>, json: bool) -> Result<i32> {
+    let verification = fat::verify_export(manifest)
+        .with_context(|| format!("verifying export {}", manifest.display()))?;
+    if let Some(path) = report_path {
+        report::write_json(&path, &verification)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&verification)?);
+    } else {
+        println!("Export verification");
+        println!("  Manifest:    {}", verification.manifest_path.display());
+        println!("  Source:      {}", verification.source_target.path.display());
+        println!(
+            "  Checked:     {} file(s), {}",
+            verification.checked,
+            util::human_bytes(verification.total_bytes)
+        );
+        println!(
+            "  Result:      {} ok, {} mismatch, {} missing, {} failed, {} skipped",
+            verification.ok,
+            verification.mismatched,
+            verification.missing,
+            verification.failed,
+            verification.skipped
+        );
+        println!();
+        if verification.files.is_empty() {
+            println!("The manifest lists no files.");
+        } else {
+            for file in &verification.files {
+                if file.status == fat::VerifyStatus::Ok {
+                    continue;
+                }
+                println!(
+                    "{:<10} {:<9} {}",
+                    file.status.label(),
+                    util::human_bytes(file.expected_size),
+                    file.path
+                );
+                if let Some(detail) = &file.detail {
+                    println!("           {detail}");
+                }
+            }
+            if verification.healthy() {
+                println!("Every exported file matches its manifest.");
+            }
+        }
+        for note in &verification.notes {
+            println!("note: {note}");
+        }
+    }
+    Ok(if verification.healthy() { 0 } else { 1 })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_evidence(
+    target_path: &str,
+    destination: &Path,
+    scan: &[PathBuf],
+    image_map: &[PathBuf],
+    partitions: &[PathBuf],
+    salvage_plan: &[PathBuf],
+    salvage_manifest: &[PathBuf],
+    impact: &[PathBuf],
+    triage: &[PathBuf],
+    verify: &[PathBuf],
+    smart: &[PathBuf],
+    extra: &[PathBuf],
+    report_path: Option<PathBuf>,
+    json: bool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let mut sources = Vec::new();
+    let groups: &[(EvidenceKind, &[PathBuf])] = &[
+        (EvidenceKind::Scan, scan),
+        (EvidenceKind::ImageMap, image_map),
+        (EvidenceKind::Partition, partitions),
+        (EvidenceKind::SalvagePlan, salvage_plan),
+        (EvidenceKind::SalvageManifest, salvage_manifest),
+        (EvidenceKind::Impact, impact),
+        (EvidenceKind::Triage, triage),
+        (EvidenceKind::Verify, verify),
+        (EvidenceKind::Smart, smart),
+        (EvidenceKind::Other, extra),
+    ];
+    for (kind, paths) in groups {
+        for path in *paths {
+            sources.push(EvidenceSource::new(*kind, path.as_path()));
+        }
+    }
+    if sources.is_empty() {
+        bail!(
+            "nothing to collect: pass at least one --scan, --image-map, --partitions, \
+             --salvage-plan, --salvage-manifest, --impact, --triage, --verify, --smart or --extra"
+        );
+    }
+    let bundle = evidence::collect(&target, destination, &sources)
+        .with_context(|| format!("collecting evidence into {}", destination.display()))?;
+    if let Some(path) = report_path {
+        report::write_json(&path, &bundle)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&bundle)?);
+    } else {
+        println!("Evidence bundle");
+        println!("  Destination: {}", bundle.destination.display());
+        println!("  Source:      {}", bundle.target.path.display());
+        println!(
+            "  Artifacts:   {} ({})",
+            bundle.entries.len(),
+            util::human_bytes(bundle.total_bytes)
+        );
+        for entry in &bundle.entries {
+            println!(
+                "  {:<22} {:<10} {:>10}  {:08x}  {}",
+                entry.name,
+                entry.kind.label(),
+                util::human_bytes(entry.bytes),
+                entry.crc32,
+                entry.label
+            );
+        }
+        println!("  Index:       {}", bundle.index_path().display());
+        println!("  README:      {}", bundle.readme_path().display());
+        for warning in &bundle.warnings {
+            println!("warning: {warning}");
+        }
+    }
+    Ok(if bundle.warnings.is_empty() { 0 } else { 1 })
 }
 
 fn print_impact_report(report: &impact::ImpactReport, sources: &[String]) {

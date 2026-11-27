@@ -185,6 +185,49 @@ sectorscope-cli impact /dev/sdb1 --scan scan.json --no-slow --intact
 Exit code `1` means at least one file is affected. See
 [forensics.md](forensics.md).
 
+### `verify <manifest>`
+
+Re-check an exported FAT tree against the size and CRC32 in its manifest. This
+reads the destination only; the source is not opened.
+
+```sh
+sectorscope-cli verify ~/salvage/sectorscope-fat-manifest.json
+sectorscope-cli verify ~/salvage/sectorscope-fat-manifest.json --report verify.json --json
+```
+
+Exit code `1` means a file is mismatched, missing or unreadable. See
+[evidence.md](evidence.md).
+
+### `evidence <target> --dest DIR`
+
+Collect reports into one folder with a checksummed index and README.
+
+```sh
+sectorscope-cli evidence /dev/sdb1 --dest ~/case-01 \
+    --scan scan.json --image-map disk.img.map.json --partitions partitions.json \
+    --salvage-plan plan.json --salvage-manifest ~/salvage/sectorscope-fat-manifest.json \
+    --impact impact.json --verify verify.json --smart smart.json
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--dest DIR` | Destination folder (required) |
+| `--scan FILE` | Surface-scan report; repeatable |
+| `--image-map FILE` | Image map; repeatable |
+| `--partitions FILE` | Partition report JSON (from `partitions --report`); repeatable |
+| `--salvage-plan FILE` | Salvage plan; repeatable |
+| `--salvage-manifest FILE` | Export manifest; repeatable |
+| `--impact FILE` | Impact report; repeatable |
+| `--triage FILE` | Triage report; repeatable |
+| `--verify FILE` | Verification report; repeatable |
+| `--smart FILE` | SMART snapshot; repeatable |
+| `--extra FILE` | Any other artifact; repeatable |
+| `--report FILE` | Copy the bundle index here too |
+| `--json` | Print the bundle index as JSON |
+
+Exit code `1` means the bundle was written but a requested artifact was
+missing. See [evidence.md](evidence.md).
+
 ### `salvage <target> --dest DIR`
 
 Plan and export a FAT12/16/32 filesystem from a device or image, export-first.

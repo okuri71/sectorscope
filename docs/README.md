@@ -15,6 +15,7 @@ supported path and the honest gaps.
 | [Image first](image.md) | Copy a failing drive once, with a crash-safe map and space preflight. |
 | [FAT salvage](fat-salvage.md) | Export-first directory recovery for FAT12/16/32 with verification and resume. |
 | [Forensics](forensics.md) | Read-only MBR/GPT inspection and naming the files that own bad sectors. |
+| [Verification & evidence](evidence.md) | Re-check an export, build a checksummed case bundle, preview recovered images. |
 | [Safety model](safety.md) | Read-only guarantees, repair gates, same-disk checks. |
 | [CLI reference](cli.md) | Commands, flags, exit codes, examples. |
 | [Recovery guide](recovery.md) | Filetypes, spatial estimates, carving limits. |

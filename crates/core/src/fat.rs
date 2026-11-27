@@ -311,6 +311,66 @@ pub struct SalvageReport {
     pub notes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyStatus {
+    Ok,
+    Mismatch,
+    Missing,
+    Skipped,
+    Failed,
+}
+
+impl VerifyStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Mismatch => "mismatch",
+            Self::Missing => "missing",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyFile {
+    pub id: usize,
+    pub path: String,
+    pub export_path: PathBuf,
+    pub expected_size: u64,
+    pub expected_crc32: u32,
+    pub actual_size: Option<u64>,
+    pub actual_crc32: Option<u32>,
+    pub status: VerifyStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyReport {
+    pub schema: u32,
+    pub tool_version: String,
+    pub generated_at: String,
+    pub source_target: TargetInfo,
+    pub manifest_path: PathBuf,
+    pub manifest_generated_at: String,
+    pub files: Vec<VerifyFile>,
+    pub checked: u64,
+    pub ok: u64,
+    pub mismatched: u64,
+    pub missing: u64,
+    pub skipped: u64,
+    pub failed: u64,
+    pub total_bytes: u64,
+    pub notes: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn healthy(&self) -> bool {
+        self.mismatched == 0 && self.missing == 0 && self.failed == 0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SalvageSnapshot {
     pub sample: Sample,
@@ -1983,6 +2043,127 @@ where
     Ok(report)
 }
 
+/// Re-check an exported tree against its recorded manifest.
+///
+/// This never touches the source. It only reads the files named by the manifest
+/// (the export destination) and compares their size and CRC32. It is safe to run
+/// after copying the export to another disk.
+pub fn verify_export(manifest_path: &Path) -> io::Result<VerifyReport> {
+    let report: SalvageReport = report::load_json(manifest_path)?;
+    let mut files = Vec::with_capacity(report.files.len());
+    let mut ok = 0u64;
+    let mut mismatched = 0u64;
+    let mut missing = 0u64;
+    let mut skipped = 0u64;
+    let mut failed = 0u64;
+    let mut total_bytes = 0u64;
+
+    for file in &report.files {
+        if file.skipped {
+            skipped += 1;
+            files.push(VerifyFile {
+                id: file.id,
+                path: file.path.clone(),
+                export_path: file.export_path.clone(),
+                expected_size: file.written_size,
+                expected_crc32: file.crc32,
+                actual_size: None,
+                actual_crc32: None,
+                status: VerifyStatus::Skipped,
+                detail: Some("the manifest marked this file as skipped".to_string()),
+            });
+            continue;
+        }
+        match crc_file(&file.export_path) {
+            Ok((size, crc)) => {
+                total_bytes = total_bytes.saturating_add(size);
+                let status = if size == file.written_size && crc == file.crc32 {
+                    ok += 1;
+                    VerifyStatus::Ok
+                } else {
+                    mismatched += 1;
+                    VerifyStatus::Mismatch
+                };
+                let detail = if status == VerifyStatus::Mismatch {
+                    Some(format!(
+                        "manifest says {} bytes crc {:08x}; found {size} bytes crc {crc:08x}",
+                        file.written_size, file.crc32
+                    ))
+                } else {
+                    file.error.clone()
+                };
+                files.push(VerifyFile {
+                    id: file.id,
+                    path: file.path.clone(),
+                    export_path: file.export_path.clone(),
+                    expected_size: file.written_size,
+                    expected_crc32: file.crc32,
+                    actual_size: Some(size),
+                    actual_crc32: Some(crc),
+                    status,
+                    detail,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing += 1;
+                files.push(VerifyFile {
+                    id: file.id,
+                    path: file.path.clone(),
+                    export_path: file.export_path.clone(),
+                    expected_size: file.written_size,
+                    expected_crc32: file.crc32,
+                    actual_size: None,
+                    actual_crc32: None,
+                    status: VerifyStatus::Missing,
+                    detail: Some(format!("cannot read {}: {error}", file.export_path.display())),
+                });
+            }
+            Err(error) => {
+                failed += 1;
+                files.push(VerifyFile {
+                    id: file.id,
+                    path: file.path.clone(),
+                    export_path: file.export_path.clone(),
+                    expected_size: file.written_size,
+                    expected_crc32: file.crc32,
+                    actual_size: None,
+                    actual_crc32: None,
+                    status: VerifyStatus::Failed,
+                    detail: Some(format!("cannot read {}: {error}", file.export_path.display())),
+                });
+            }
+        }
+    }
+
+    let mut notes = vec![
+        "Re-verification read only the exported files; the source was not opened.".to_string(),
+        "A mismatch can mean media rot, a bad copy to this disk, or an edited file.".to_string(),
+    ];
+    if report.cancelled {
+        notes.push(
+            "The original export was cancelled, so the manifest may be incomplete.".to_string(),
+        );
+    }
+
+    Ok(VerifyReport {
+        schema: REPORT_SCHEMA,
+        tool_version: crate::VERSION.to_string(),
+        generated_at: util::now_rfc3339(),
+        source_target: report.target.clone(),
+        manifest_path: manifest_path.to_path_buf(),
+        manifest_generated_at: report.finished_at.clone(),
+        files,
+        checked: report.files.len() as u64,
+        ok,
+        mismatched,
+        missing,
+        skipped,
+        failed,
+        total_bytes,
+        notes,
+    })
+}
+
 fn load_prior(target: &TargetInfo, manifest: &Path, plan: &SalvagePlan) -> Option<SalvageReport> {
     let report: SalvageReport = report::load_json(manifest).ok()?;
     if report.target.path != target.path
@@ -2311,6 +2492,16 @@ mod tests {
         assert_eq!(again.bytes_written, 0, "verified files should be skipped");
         assert_eq!(again.files.len(), 3);
         assert_eq!(again.failures, 0);
+
+        let verify = verify_export(&report.manifest_path).unwrap();
+        assert_eq!(verify.checked, 3);
+        assert_eq!(verify.ok, 3);
+        assert!(verify.healthy());
+
+        std::fs::write(destination.join("live/HELLO.TXT"), b"tampered").unwrap();
+        let verify = verify_export(&report.manifest_path).unwrap();
+        assert_eq!(verify.mismatched, 1);
+        assert!(!verify.healthy());
     }
 
     #[test]

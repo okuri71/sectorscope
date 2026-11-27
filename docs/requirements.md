@@ -42,6 +42,9 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 33 | Find text/strings in raw bytes | Done | `hex::find` bounded literal or printable-run search; CLI `hex --find`/`--strings`; GUI finder with jump-to-offset |
 | 34 | Partition-table forensics | Done | `core/partition.rs` MBR + extended EBR chain + GPT primary/backup, CRC32, GUID labels, gaps/overlaps/hidden flags; CLI `partitions`; GUI **Forensics** tab; see `forensics.md` |
 | 35 | Map bad sectors to affected filenames | Done (FAT) | `core/impact.rs` joins scan/image-map ranges with salvage-plan cluster runs, per-file hit offsets and `intact`/`slow`/`damaged`/`destroyed`; CLI `impact`; GUI **Forensics** tab |
+| 36 | Verify an export after writing it | Done | `fat::verify_export` re-hashes destination files against the manifest; CLI `verify`; GUI **Re-verify export**; see `evidence.md` |
+| 37 | Keep the evidence trail together | Done | `core/evidence.rs` copies reports through `.part`+`fsync`+rename into a folder with CRC32 index and README; CLI `evidence`; GUI **Evidence bundle** |
+| 38 | Visual contact sheet of recovered images | Done | GUI **Recovery → Contact sheet** decodes JPEG/PNG/GIF copies into bounded thumbnails (`image` crate) |
 
 ## Notes on the honest gaps
 

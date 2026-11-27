@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (73 tests, all passing):
+Current coverage (76 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -29,6 +29,8 @@ Current coverage (73 tests, all passing):
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
+| Verification | re-check exported files, detect a tampered byte, missing and skipped entries |
+| Evidence | copies with CRC32, collision-free names, missing-source warnings, in-place artifacts |
 
 These run against temporary images under `tempfile`. No device is touched.
 
@@ -168,7 +170,35 @@ Verify that:
 - the GUI **Forensics** tab runs both reports without blocking the window and
   the table scrolls within the pane.
 
-## 8. Manual GUI check (X11)
+## 8. Verification, evidence and contact-sheet check
+
+```sh
+# after an export
+sectorscope-cli verify "$DEST/sectorscope-fat-manifest.json"; echo $?   # 0 when healthy
+
+# bundle the reports
+sectorscope-cli evidence disk.img --dest /tmp/bundle \
+    --scan scan.json --partitions partitions.json --salvage-manifest \
+    "$DEST/sectorscope-fat-manifest.json"
+
+# corrupt one exported file and verify again
+printf 'x' >> "$DEST/live/HELLO.TXT"
+sectorscope-cli verify "$DEST/sectorscope-fat-manifest.json"; echo $?   # 1, status mismatch
+```
+
+Verify that:
+
+- a healthy export exits `0` and a changed file is reported as `mismatch`,
+- the bundle contains `README.md` and `sectorscope-evidence.json` plus one copy
+  of each artifact, with CRC32 values in the index,
+- a missing `--scan` path only produces a warning and exit `1`, while the rest
+  of the bundle is still written,
+- the GUI **Re-verify export** table lists non-ok files, and the **Evidence
+  bundle** card copies the current in-memory reports,
+- **Recovery → Load thumbnails** shows recovered JPEG/PNG/GIF copies and skips
+  undecodable files.
+
+## 9. Manual GUI check (X11)
 
 ```sh
 WINIT_UNIX_BACKEND=x11 ./target/debug/sectorscope

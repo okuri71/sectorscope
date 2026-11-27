@@ -9,6 +9,7 @@ use sectorscope_core::carve::{
     self, Candidate, FileKind, RecoveryOptions, RecoveryReport, RecoverySnapshot, SurveyReport,
 };
 use sectorscope_core::device::{self, TargetInfo, TargetKind};
+use sectorscope_core::evidence::{self, EvidenceBundle, EvidenceKind, EvidenceSource};
 use sectorscope_core::fat::{
     self, EntryState, SalvageOptions, SalvagePlan, SalvageReport, SalvageSnapshot,
 };
@@ -141,6 +142,29 @@ impl Default for ScanUi {
     }
 }
 
+struct ContactThumb {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    image: egui::ColorImage,
+}
+
+struct ContactItem {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    texture: egui::TextureHandle,
+    display: Vec2,
+}
+
+#[derive(Default)]
+struct ContactUi {
+    loading: bool,
+    rx: Option<Receiver<Vec<ContactThumb>>>,
+    items: Vec<ContactItem>,
+    error: Option<String>,
+}
+
 struct RecoveryUi {
     destination: String,
     kinds: Vec<FileKind>,
@@ -153,6 +177,7 @@ struct RecoveryUi {
     survey: Option<SurveyState>,
     report: Option<RecoveryReport>,
     error: Option<String>,
+    contact: ContactUi,
 }
 
 impl Default for RecoveryUi {
@@ -169,6 +194,7 @@ impl Default for RecoveryUi {
             survey: None,
             report: None,
             error: None,
+            contact: ContactUi::default(),
         }
     }
 }
@@ -229,6 +255,15 @@ struct ForensicsUi {
     impact_error: Option<String>,
     include_slow: bool,
     include_intact: bool,
+    evidence_destination: String,
+    evidence_running: bool,
+    evidence_rx: Option<Receiver<Result<EvidenceBundle, String>>>,
+    evidence_bundle: Option<EvidenceBundle>,
+    evidence_error: Option<String>,
+    verify_running: bool,
+    verify_rx: Option<Receiver<Result<fat::VerifyReport, String>>>,
+    verify_report: Option<fat::VerifyReport>,
+    verify_error: Option<String>,
 }
 
 impl Default for ForensicsUi {
@@ -245,6 +280,15 @@ impl Default for ForensicsUi {
             impact_error: None,
             include_slow: true,
             include_intact: false,
+            evidence_destination: default_evidence_destination(),
+            evidence_running: false,
+            evidence_rx: None,
+            evidence_bundle: None,
+            evidence_error: None,
+            verify_running: false,
+            verify_rx: None,
+            verify_report: None,
+            verify_error: None,
         }
     }
 }
@@ -499,6 +543,12 @@ impl SectorScopeApp {
         self.forensics.partitions_rx = None;
         self.forensics.impact_running = false;
         self.forensics.impact_rx = None;
+        self.forensics.verify_running = false;
+        self.forensics.verify_rx = None;
+        self.forensics.evidence_running = false;
+        self.forensics.evidence_rx = None;
+        self.recovery.contact.loading = false;
+        self.recovery.contact.rx = None;
     }
 
     fn select_target(&mut self, target: TargetInfo) {
@@ -517,6 +567,12 @@ impl SectorScopeApp {
         self.forensics.partition_error = None;
         self.forensics.impact_report = None;
         self.forensics.impact_error = None;
+        self.forensics.verify_report = None;
+        self.forensics.verify_error = None;
+        self.forensics.evidence_bundle = None;
+        self.forensics.evidence_error = None;
+        self.recovery.contact.items.clear();
+        self.recovery.contact.error = None;
         self.salvage.plan = None;
         self.salvage.report = None;
         self.salvage.snapshot = None;
@@ -770,6 +826,147 @@ impl SectorScopeApp {
         });
     }
 
+    fn start_verify(&mut self) {
+        let Some(report) = &self.salvage.report else {
+            self.forensics.verify_error =
+                Some("Export a tree first; verification reads its manifest.".to_string());
+            return;
+        };
+        let manifest = report.manifest_path.clone();
+        self.forensics.verify_running = true;
+        self.forensics.verify_report = None;
+        self.forensics.verify_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.forensics.verify_rx = Some(rx);
+        self.log(format!("Re-verifying exported files in {}…", manifest.display()));
+        std::thread::spawn(move || {
+            let result = fat::verify_export(&manifest).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn start_evidence(&mut self) {
+        let Some(target) = self.target.clone() else {
+            self.forensics.evidence_error = Some("Select a target first.".to_string());
+            return;
+        };
+        let destination = PathBuf::from(self.forensics.evidence_destination.trim());
+        if destination.as_os_str().is_empty() {
+            self.forensics.evidence_error = Some("Choose a destination folder.".to_string());
+            return;
+        }
+        if let Err(error) = std::fs::create_dir_all(&destination) {
+            self.forensics.evidence_error =
+                Some(format!("cannot create {}: {error}", destination.display()));
+            return;
+        }
+        let stamp = evidence_stamp();
+
+        let mut sources: Vec<EvidenceSource> = Vec::new();
+        if let Some(scan) = &self.scan.report {
+            if let Some(path) = &self.scan.report_path {
+                if path.is_file() {
+                    sources.push(
+                        EvidenceSource::new(EvidenceKind::Scan, path)
+                            .with_label("surface scan saved by the GUI"),
+                    );
+                }
+            } else {
+                let path = destination.join(format!("scan-{stamp}.json"));
+                if let Err(error) = report::write_json(&path, scan) {
+                    self.forensics.evidence_error =
+                        Some(format!("cannot write {}: {error}", path.display()));
+                    return;
+                }
+                sources.push(
+                    EvidenceSource::new(EvidenceKind::Scan, &path)
+                        .with_label("surface scan (in memory)"),
+                );
+            }
+        }
+        let map_path = PathBuf::from(format!("{}.map.json", target.path.display()));
+        if map_path.is_file() {
+            sources.push(EvidenceSource::new(EvidenceKind::ImageMap, &map_path));
+        }
+        if let Some(report) = &self.forensics.partition_report {
+            let path = destination.join(format!("partitions-{stamp}.json"));
+            if let Err(error) = report::write_json(&path, report) {
+                self.forensics.evidence_error =
+                    Some(format!("cannot write {}: {error}", path.display()));
+                return;
+            }
+            sources.push(EvidenceSource::new(EvidenceKind::Partition, &path));
+        }
+        if let Some(plan) = &self.salvage.plan {
+            let path = destination.join(format!("salvage-plan-{stamp}.json"));
+            if let Err(error) = report::write_json(&path, plan) {
+                self.forensics.evidence_error =
+                    Some(format!("cannot write {}: {error}", path.display()));
+                return;
+            }
+            sources.push(EvidenceSource::new(EvidenceKind::SalvagePlan, &path));
+        }
+        if let Some(report) = &self.salvage.report {
+            if report.manifest_path.is_file() {
+                sources.push(EvidenceSource::new(
+                    EvidenceKind::SalvageManifest,
+                    &report.manifest_path,
+                ));
+            }
+        }
+        if let Some(report) = &self.forensics.impact_report {
+            let path = destination.join(format!("impact-{stamp}.json"));
+            if let Err(error) = report::write_json(&path, report) {
+                self.forensics.evidence_error =
+                    Some(format!("cannot write {}: {error}", path.display()));
+                return;
+            }
+            sources.push(EvidenceSource::new(EvidenceKind::Impact, &path));
+        }
+        if let Some(report) = &self.forensics.verify_report {
+            let path = destination.join(format!("verify-{stamp}.json"));
+            if let Err(error) = report::write_json(&path, report) {
+                self.forensics.evidence_error =
+                    Some(format!("cannot write {}: {error}", path.display()));
+                return;
+            }
+            sources.push(EvidenceSource::new(EvidenceKind::Verify, &path));
+        }
+        if let Some(smart) = &self.smart {
+            let path = destination.join(format!("smart-{stamp}.json"));
+            if let Err(error) = report::write_json(&path, smart) {
+                self.forensics.evidence_error =
+                    Some(format!("cannot write {}: {error}", path.display()));
+                return;
+            }
+            sources.push(EvidenceSource::new(EvidenceKind::Smart, &path));
+        }
+        if sources.is_empty() {
+            self.forensics.evidence_error = Some(
+                "Nothing to collect yet. Run a scan, partition inspection, salvage or impact \
+                 mapping first."
+                    .to_string(),
+            );
+            return;
+        }
+
+        self.forensics.evidence_running = true;
+        self.forensics.evidence_bundle = None;
+        self.forensics.evidence_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.forensics.evidence_rx = Some(rx);
+        self.log(format!(
+            "Collecting {} artifact(s) into {}…",
+            sources.len(),
+            destination.display()
+        ));
+        std::thread::spawn(move || {
+            let result = evidence::collect(&target, &destination, &sources)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
     fn poll_forensics(&mut self) {
         if let Some(rx) = &self.forensics.partitions_rx {
             match rx.try_recv() {
@@ -825,6 +1022,63 @@ impl SectorScopeApp {
                     self.forensics.impact_rx = None;
                     self.forensics.impact_error =
                         Some("impact worker stopped unexpectedly".to_string());
+                }
+            }
+        }
+        if let Some(rx) = &self.forensics.verify_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.forensics.verify_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.log(format!(
+                                "Verification: {} ok, {} mismatch, {} missing, {} failed.",
+                                report.ok, report.mismatched, report.missing, report.failed
+                            ));
+                            self.forensics.verify_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.log(format!("Verification failed: {error}"));
+                            self.forensics.verify_error = Some(error);
+                        }
+                    }
+                    self.forensics.verify_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.forensics.verify_running = false;
+                    self.forensics.verify_rx = None;
+                    self.forensics.verify_error =
+                        Some("verification worker stopped unexpectedly".to_string());
+                }
+            }
+        }
+        if let Some(rx) = &self.forensics.evidence_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.forensics.evidence_running = false;
+                    match result {
+                        Ok(bundle) => {
+                            self.log(format!(
+                                "Evidence bundle: {} artifact(s), {}.",
+                                bundle.entries.len(),
+                                util::human_bytes(bundle.total_bytes)
+                            ));
+                            self.forensics.evidence_bundle = Some(bundle);
+                        }
+                        Err(error) => {
+                            self.log(format!("Evidence bundle failed: {error}"));
+                            self.forensics.evidence_error = Some(error);
+                        }
+                    }
+                    self.forensics.evidence_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.forensics.evidence_running = false;
+                    self.forensics.evidence_rx = None;
+                    self.forensics.evidence_error =
+                        Some("evidence worker stopped unexpectedly".to_string());
                 }
             }
         }
@@ -893,6 +1147,13 @@ impl SectorScopeApp {
                 "The plan does not fit the destination. Choose another disk or free space first."
                     .to_string(),
             );
+            return;
+        }
+        if let Err(error) = std::fs::create_dir_all(&destination) {
+            self.salvage.error = Some(format!(
+                "cannot create destination {}: {error}",
+                destination.display()
+            ));
             return;
         }
         self.salvage.cancel.store(false, Ordering::SeqCst);
@@ -1051,6 +1312,117 @@ impl SectorScopeApp {
                 self.recovery.running = false;
                 self.recovery.error = Some("recovery worker stopped unexpectedly".to_string());
             }
+        }
+    }
+
+    fn start_contact_sheet(&mut self) {
+        let Some(report) = &self.recovery.report else {
+            self.recovery.contact.error =
+                Some("Extract some files first; the sheet reads the recovered copies.".to_string());
+            return;
+        };
+        let mut paths: Vec<(PathBuf, String, u64)> = report
+            .files
+            .iter()
+            .filter(|file| matches!(file.kind, FileKind::Jpeg | FileKind::Png | FileKind::Gif))
+            .take(120)
+            .map(|file| {
+                let name = file
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| file.path.display().to_string());
+                (file.path.clone(), name, file.size)
+            })
+            .collect();
+        if paths.is_empty() {
+            self.recovery.contact.error =
+                Some("The last extraction contains no JPEG, PNG or GIF files.".to_string());
+            return;
+        }
+        paths.shrink_to_fit();
+        self.recovery.contact.loading = true;
+        self.recovery.contact.error = None;
+        self.recovery.contact.items.clear();
+        let (tx, rx) = mpsc::channel();
+        self.recovery.contact.rx = Some(rx);
+        self.log(format!(
+            "Building a contact sheet for {} recovered image(s)…",
+            paths.len()
+        ));
+        std::thread::spawn(move || {
+            let mut thumbs = Vec::new();
+            for (path, name, size) in paths {
+                if size > 64 * 1024 * 1024 {
+                    continue;
+                }
+                let decoded = image::ImageReader::open(&path)
+                    .and_then(|reader| reader.with_guessed_format())
+                    .map_err(|error| error.to_string())
+                    .and_then(|reader| reader.decode().map_err(|error| error.to_string()));
+                let Ok(decoded) = decoded else {
+                    continue;
+                };
+                let thumb = decoded.thumbnail(220, 160);
+                let rgba = thumb.to_rgba8();
+                let width = rgba.width() as usize;
+                let height = rgba.height() as usize;
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                thumbs.push(ContactThumb {
+                    path,
+                    name,
+                    size,
+                    image: egui::ColorImage::from_rgba_unmultiplied(
+                        [width, height],
+                        rgba.as_raw(),
+                    ),
+                });
+            }
+            let _ = tx.send(thumbs);
+        });
+    }
+
+    fn poll_contact(&mut self, ctx: &egui::Context) {
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.recovery.contact.rx {
+            match rx.try_recv() {
+                Ok(thumbs) => received = Some(thumbs),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if let Some(thumbs) = received {
+            self.recovery.contact.items = thumbs
+                .into_iter()
+                .map(|thumb| {
+                    let [width, height] = thumb.image.size;
+                    let source = Vec2::new(width as f32, height as f32);
+                    let scale: f32 = (200.0 / source.x)
+                        .min(150.0 / source.y)
+                        .min(1.0)
+                        .max(0.05);
+                    let display = source * scale;
+                    let texture =
+                        ctx.load_texture(&thumb.name, thumb.image, egui::TextureOptions::LINEAR);
+                    ContactItem {
+                        path: thumb.path,
+                        name: thumb.name,
+                        size: thumb.size,
+                        texture,
+                        display,
+                    }
+                })
+                .collect();
+            self.recovery.contact.loading = false;
+            self.recovery.contact.rx = None;
+        } else if disconnected {
+            self.recovery.contact.loading = false;
+            self.recovery.contact.rx = None;
+            self.recovery.contact.error =
+                Some("contact-sheet worker stopped unexpectedly".to_string());
         }
     }
 
@@ -1503,6 +1875,7 @@ impl SectorScopeApp {
         self.poll_forensics();
         self.poll_salvage();
         self.poll_recovery();
+        self.poll_contact(ctx);
         self.poll_check();
         self.poll_hex();
         self.poll_hex_find();
@@ -1512,8 +1885,11 @@ impl SectorScopeApp {
             || self.scan.running
             || self.forensics.partitions_running
             || self.forensics.impact_running
+            || self.forensics.verify_running
+            || self.forensics.evidence_running
             || self.salvage.running
             || self.recovery.running
+            || self.recovery.contact.loading
             || self.check.running
             || self.hex.loading
             || self.hex.find_loading
@@ -1619,6 +1995,8 @@ impl SectorScopeApp {
         self.recovery.survey = None;
         self.recovery.report = None;
         self.recovery.error = None;
+        self.recovery.contact.items.clear();
+        self.recovery.contact.error = None;
         let (tx, rx) = mpsc::channel();
         self.recovery.rx = Some(rx);
         self.log("Starting read-only recovery survey...");
@@ -1655,6 +2033,8 @@ impl SectorScopeApp {
         self.recovery.snapshot = None;
         self.recovery.report = None;
         self.recovery.error = None;
+        self.recovery.contact.items.clear();
+        self.recovery.contact.error = None;
         let (tx, rx) = mpsc::channel();
         self.recovery.rx = Some(rx);
         self.log("Extracting selected recoverable files...");
@@ -2042,6 +2422,7 @@ impl SectorScopeApp {
 
                 let targets = self.targets.clone();
                 egui::ScrollArea::vertical()
+                    .id_salt("targets_list")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if targets.is_empty() {
@@ -2214,6 +2595,7 @@ impl SectorScopeApp {
         ui.add_space(8.0);
 
         egui::ScrollArea::vertical()
+            .id_salt("health_tab")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.health_card(ui);
@@ -2538,6 +2920,7 @@ impl SectorScopeApp {
         ui.add_space(8.0);
 
         egui::ScrollArea::vertical()
+            .id_salt("triage_tab")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if items.is_empty() {
@@ -2705,6 +3088,10 @@ impl SectorScopeApp {
         let mut run = false;
         let scan_ready = self.scan.report.is_some();
 
+        egui::ScrollArea::vertical()
+            .id_salt("scan_tab")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         card(ui, "Damage triage", |ui| {
             ui.label(
                 "Separates physical media failure from cable/bridge problems and filesystem \
@@ -2890,6 +3277,8 @@ impl SectorScopeApp {
                 ui.label("• INCONCLUSIVE: evidence is missing or split. Add a scan and a check.");
             });
         }
+
+            });
 
         if run {
             self.start_triage();
@@ -3083,6 +3472,7 @@ impl SectorScopeApp {
                     ui.add_space(4.0);
                     ui.label(RichText::new("Unreadable regions").strong());
                     egui::ScrollArea::vertical()
+                        .id_salt("scan_bad_ranges")
                         .max_height(120.0)
                         .show(ui, |ui| {
                             for range in report.bad_ranges.iter().take(200) {
@@ -3472,8 +3862,10 @@ impl SectorScopeApp {
         };
         let mut inspect = false;
         let mut map_impact = false;
+        let mut collect_evidence = false;
 
         egui::ScrollArea::vertical()
+            .id_salt("forensics_tab")
             .auto_shrink([false, false])
             .show(ui, |ui| {
         card(ui, "Partition-table forensics", |ui| {
@@ -3711,6 +4103,7 @@ impl SectorScopeApp {
                     ui.label("No file owns a bad range.");
                 } else {
                     egui::ScrollArea::vertical()
+                        .id_salt("impact_files")
                         .max_height(280.0)
                         .show(ui, |ui| {
                             egui::Grid::new("impact_files")
@@ -3743,6 +4136,81 @@ impl SectorScopeApp {
                 }
             });
         }
+
+        card(ui, "Evidence bundle", |ui| {
+            ui.label(
+                "Copies the reports produced so far into one folder with a checksummed index and \
+                 a README. In-memory results are written first; sources are only read.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Destination");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.forensics.evidence_destination)
+                        .desired_width(ui.available_width() - 8.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.forensics.evidence_running,
+                        egui::Button::new("Collect evidence bundle"),
+                    )
+                    .clicked()
+                {
+                    collect_evidence = true;
+                }
+                if self.forensics.evidence_running {
+                    ui.spinner();
+                    ui.label(RichText::new("copying…").small().color(MUTED));
+                }
+            });
+            if let Some(error) = &self.forensics.evidence_error {
+                ui.label(RichText::new(error).color(RED));
+            }
+        });
+
+        if let Some(bundle) = &self.forensics.evidence_bundle {
+            card(ui, "Bundle collected", |ui| {
+                ui.label(format!(
+                    "{} artifact(s), {} total.",
+                    bundle.entries.len(),
+                    util::human_bytes(bundle.total_bytes)
+                ));
+                ui.label(
+                    RichText::new(format!("Index: {}", bundle.index_path().display()))
+                        .small()
+                        .color(MUTED),
+                );
+                ui.label(
+                    RichText::new(format!("README: {}", bundle.readme_path().display()))
+                        .small()
+                        .color(MUTED),
+                );
+                if !bundle.entries.is_empty() {
+                    egui::Grid::new("evidence_entries")
+                        .num_columns(4)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("FILE").small().strong());
+                            ui.label(RichText::new("KIND").small().strong());
+                            ui.label(RichText::new("SIZE").small().strong());
+                            ui.label(RichText::new("CRC32").small().strong());
+                            ui.end_row();
+                            for entry in &bundle.entries {
+                                ui.label(&entry.name);
+                                ui.label(entry.kind.label());
+                                ui.label(util::human_bytes(entry.bytes));
+                                ui.label(RichText::new(format!("{:08x}", entry.crc32)).monospace());
+                                ui.end_row();
+                            }
+                        });
+                }
+                for warning in &bundle.warnings {
+                    ui.label(RichText::new(format!("warning: {warning}")).color(YELLOW));
+                }
+            });
+        }
             });
 
         if inspect {
@@ -3750,6 +4218,9 @@ impl SectorScopeApp {
         }
         if map_impact {
             self.start_impact();
+        }
+        if collect_evidence {
+            self.start_evidence();
         }
     }
 
@@ -3760,7 +4231,12 @@ impl SectorScopeApp {
         };
         let mut build = false;
         let mut export = false;
+        let mut verify = false;
 
+        egui::ScrollArea::vertical()
+            .id_salt("salvage_tab")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         card(ui, "FAT salvage (export-first)", |ui| {
             ui.label(
                 "Reads a FAT12/16/32 filesystem, maps live, deleted and orphaned files, states how \
@@ -3926,6 +4402,7 @@ impl SectorScopeApp {
                     });
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical()
+                    .id_salt("salvage_entries")
                     .max_height(220.0)
                     .show(ui, |ui| {
                         egui::Grid::new("salvage_entries_grid")
@@ -3994,9 +4471,89 @@ impl SectorScopeApp {
                             .color(RED),
                     );
                 }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.forensics.verify_running,
+                            egui::Button::new("Re-verify export"),
+                        )
+                        .clicked()
+                    {
+                        verify = true;
+                    }
+                    if self.forensics.verify_running {
+                        ui.spinner();
+                    }
+                });
+                if let Some(error) = &self.forensics.verify_error {
+                    ui.label(RichText::new(error).color(RED));
+                }
             });
         }
 
+        if let Some(report) = &self.forensics.verify_report {
+            card(ui, "Verification result", |ui| {
+                let color = if report.healthy() { GREEN } else { RED };
+                ui.label(
+                    RichText::new(format!(
+                        "{} ok, {} mismatch, {} missing, {} failed, {} skipped",
+                        report.ok,
+                        report.mismatched,
+                        report.missing,
+                        report.failed,
+                        report.skipped
+                    ))
+                    .color(color)
+                    .strong(),
+                );
+                ui.label(format!(
+                    "Checked {} file(s), {}.",
+                    report.checked,
+                    util::human_bytes(report.total_bytes)
+                ));
+                if report.files.iter().any(|file| file.status != fat::VerifyStatus::Ok) {
+                    egui::ScrollArea::vertical()
+                        .id_salt("verify_files_list")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("verify_files")
+                                .num_columns(4)
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("STATUS").small().strong());
+                                    ui.label(RichText::new("SIZE").small().strong());
+                                    ui.label(RichText::new("CRC32").small().strong());
+                                    ui.label(RichText::new("PATH").small().strong());
+                                    ui.end_row();
+                                    for file in &report.files {
+                                        let bad = file.status != fat::VerifyStatus::Ok;
+                                        ui.label(
+                                            RichText::new(file.status.label())
+                                                .color(if bad { RED } else { GREEN })
+                                                .strong(),
+                                        );
+                                        ui.label(util::human_bytes(file.expected_size));
+                                        ui.label(
+                                            RichText::new(format!("{:08x}", file.expected_crc32))
+                                                .monospace(),
+                                        );
+                                        ui.label(&file.path);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+                for note in &report.notes {
+                    ui.label(RichText::new(note).small().color(MUTED));
+                }
+            });
+        }
+
+            });
+
+        if verify {
+            self.start_verify();
+        }
         if build {
             self.start_salvage_plan();
         }
@@ -4012,7 +4569,12 @@ impl SectorScopeApp {
         };
         let mut start_survey = false;
         let mut start_extract = false;
+        let mut load_contact = false;
 
+        egui::ScrollArea::vertical()
+            .id_salt("recovery_tab")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         card(ui, "Recovery survey & extraction", |ui| {
             ui.label(
                 "Survey scans raw media for file signatures and estimates the destination space \
@@ -4200,6 +4762,7 @@ impl SectorScopeApp {
                     recovery.failures.len()
                 ));
                 egui::ScrollArea::vertical()
+                    .id_salt("recovery_files")
                     .max_height(240.0)
                     .show(ui, |ui| {
                         for file in &recovery.files {
@@ -4234,6 +4797,77 @@ impl SectorScopeApp {
             });
         }
 
+        if self.recovery.report.is_some() {
+            card(ui, "Contact sheet", |ui| {
+                ui.label(
+                    "Decodes the recovered JPEG, PNG and GIF copies into thumbnails. The source \
+                     is not read again.",
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.recovery.contact.loading,
+                            egui::Button::new("Load thumbnails"),
+                        )
+                        .clicked()
+                    {
+                        load_contact = true;
+                    }
+                    if self.recovery.contact.loading {
+                        ui.spinner();
+                    }
+                    if !self.recovery.contact.items.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} thumbnail(s)",
+                                self.recovery.contact.items.len()
+                            ))
+                            .small()
+                            .color(MUTED),
+                        );
+                    }
+                });
+                if let Some(error) = &self.recovery.contact.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                if !self.recovery.contact.items.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("contact_sheet")
+                        .max_height(430.0)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for item in &self.recovery.contact.items {
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::Image::new((
+                                            item.texture.id(),
+                                            item.display,
+                                        )));
+                                        ui.label(
+                                            RichText::new(&item.name).small().color(MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(util::human_bytes(item.size))
+                                                .small()
+                                                .color(MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(item.path.display().to_string())
+                                                .small()
+                                                .color(MUTED),
+                                        );
+                                    });
+                                }
+                            });
+                        });
+                }
+            });
+        }
+
+            });
+
+        if load_contact {
+            self.start_contact_sheet();
+        }
         if start_survey {
             self.start_survey();
         } else if start_extract {
@@ -4257,6 +4891,10 @@ impl SectorScopeApp {
         let mut repair = false;
         let expected = format!("REPAIR {}", target.path.display());
 
+        egui::ScrollArea::vertical()
+            .id_salt("check_tab")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         card(ui, "Filesystem check / repair", |ui| {
             ui.label(
                 "Read-only checks are safe and never write metadata. Repair changes the \
@@ -4393,6 +5031,7 @@ impl SectorScopeApp {
                 if !outcome.stdout.trim().is_empty() {
                     ui.label(RichText::new("stdout").strong());
                     egui::ScrollArea::vertical()
+                        .id_salt("check_stdout")
                         .max_height(220.0)
                         .show(ui, |ui| {
                             ui.label(RichText::new(outcome.stdout.clone()).monospace());
@@ -4401,6 +5040,7 @@ impl SectorScopeApp {
                 if !outcome.stderr.trim().is_empty() {
                     ui.label(RichText::new("stderr").strong());
                     egui::ScrollArea::vertical()
+                        .id_salt("check_stderr")
                         .max_height(160.0)
                         .show(ui, |ui| {
                             ui.label(RichText::new(outcome.stderr.clone()).monospace());
@@ -4408,6 +5048,8 @@ impl SectorScopeApp {
                 }
             });
         }
+
+            });
 
         if start_check {
             self.start_check(repair);
@@ -4423,6 +5065,7 @@ impl SectorScopeApp {
         });
         ui.separator();
         egui::ScrollArea::vertical()
+            .id_salt("log_list")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for line in &self.logs {
@@ -4682,5 +5325,29 @@ fn default_salvage_destination() -> String {
     } else {
         "sectorscope-salvage".to_string()
     }
+}
+
+fn default_evidence_destination() -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join("sectorscope-evidence")
+            .display()
+            .to_string()
+    } else {
+        "sectorscope-evidence".to_string()
+    }
+}
+
+fn evidence_stamp() -> String {
+    util::now_rfc3339()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
