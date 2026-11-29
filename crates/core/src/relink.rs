@@ -1603,7 +1603,7 @@ fn read_at(file: &mut File, buffer: &mut [u8], offset: u64) -> io::Result<usize>
 
 #[cfg(not(unix))]
 fn read_at(file: &mut File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    use std::io::{Seek, SeekFrom};
+    use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
     file.read(buffer)
 }

@@ -594,7 +594,7 @@ pub fn inspect_target(path: &Path) -> Result<TargetInfo, DeviceError> {
             if let Ok(targets) = list_targets() {
                 if let Some(found) = targets
                     .into_iter()
-                    .find(|target| target.path.eq_ignore_ascii_case(path))
+                    .find(|target| target.path.to_string_lossy().eq_ignore_ascii_case(&text))
                 {
                     return Ok(found);
                 }
