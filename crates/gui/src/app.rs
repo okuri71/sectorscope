@@ -19,6 +19,7 @@ use sectorscope_core::history;
 use sectorscope_core::impact::{self, ImpactOptions, ImpactReport, MediaSpan};
 use sectorscope_core::partition::{self, PartitionReport};
 use sectorscope_core::report;
+use sectorscope_core::salvage;
 use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
 use sectorscope_core::smart::{self, HealthAssessment, HealthGrade, SmartInfo};
 use sectorscope_core::triage::{self, CheckFacts, ScanFacts};
@@ -804,7 +805,7 @@ impl SectorScopeApp {
         std::thread::spawn(move || {
             let plan = match plan {
                 Some(plan) => Ok(plan),
-                None => fat::plan(
+                None => salvage::plan(
                     &target,
                     &SalvageOptions {
                         destination: PathBuf::from("."),
@@ -819,7 +820,7 @@ impl SectorScopeApp {
                 .map(|plan| impact::from_plan(&plan, &spans, &options))
                 .map_err(|error| {
                     format!(
-                        "{error}. A saved plan can be supplied from the FAT salvage tab after it is built."
+                        "{error}. A saved plan can be supplied from the salvage tab after it is built."
                     )
                 });
             let _ = tx.send(result);
@@ -1118,9 +1119,9 @@ impl SectorScopeApp {
         let (tx, rx) = mpsc::channel();
         self.salvage.rx = Some(rx);
         let cancel = self.salvage.cancel.clone();
-        self.log("Building a FAT salvage plan (read-only)…");
+        self.log("Building a salvage plan (read-only)…");
         std::thread::spawn(move || {
-            let result = fat::plan(&target, &options, &cancel, |snapshot| {
+            let result = salvage::plan(&target, &options, &cancel, |snapshot| {
                 let _ = tx.send(SalvageMessage::Progress(snapshot.clone()));
             })
             .map_err(|error| error.to_string());
@@ -2168,7 +2169,7 @@ impl SectorScopeApp {
                     stage: if snapshot.phase == "export" {
                         "FAT export"
                     } else {
-                        "FAT salvage plan"
+                        "Salvage plan"
                     },
                     detail,
                     right: format!("{} file(s)", snapshot.files_written),
@@ -2177,7 +2178,7 @@ impl SectorScopeApp {
                 });
             }
             return Some(GlobalProgress {
-                stage: "FAT salvage",
+                stage: "Filesystem salvage",
                 detail: "reading the filesystem".to_string(),
                 right: String::new(),
                 fraction: 0.0,
@@ -2295,7 +2296,7 @@ impl SectorScopeApp {
                     ui.selectable_value(
                         &mut self.tab,
                         Tab::Salvage,
-                        if compact { "Salvage" } else { "FAT salvage" },
+                        if compact { "Salvage" } else { "Filesystem salvage" },
                     );
                     ui.selectable_value(
                         &mut self.tab,
@@ -4014,7 +4015,7 @@ impl SectorScopeApp {
         card(ui, "Bad-sector to file impact", |ui| {
             ui.label(
                 "Joins the bad (and optionally slow) ranges from the last surface scan or an image \
-                 map with the cluster runs in a FAT salvage plan, so each damaged file is named.",
+                 map with the cluster runs in a salvage plan, so each damaged file is named.",
             );
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.forensics.include_slow, "Include slow ranges");
@@ -4237,9 +4238,9 @@ impl SectorScopeApp {
             .id_salt("salvage_tab")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-        card(ui, "FAT salvage (export-first)", |ui| {
+        card(ui, "Filesystem salvage (export-first)", |ui| {
             ui.label(
-                "Reads a FAT12/16/32 filesystem, maps live, deleted and orphaned files, states how \
+                "Reads a FAT12/16/32, exFAT or ext2/3/4 filesystem, maps recoverable files, states how \
                  much space the export needs, then writes a verified copy into a separate \
                  destination. The source is never modified.",
             );

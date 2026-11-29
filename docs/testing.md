@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (76 tests, all passing):
+Current coverage (82 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -26,6 +26,8 @@ Current coverage (76 tests, all passing):
 | Space | margin/rounding, shortfall, FAT32 4 GiB blocker, nearest existing parent |
 | Image | byte-for-byte copy, preflight, destination guard, fast-skip zeros, resume offset, rate limit |
 | FAT salvage | FAT12/FAT32 boot parsing, VFAT LFN checksum/assembly, live/deleted/nested planning, fragmented chains, overwritten detection, lost chains, export + verify + resume |
+| exFAT salvage | boot geometry, entry sets and UTF-16 names, `NoFatChain` contiguous files, FAT-chained fragments, deleted entries, bitmap-based lost chains, export + verify |
+| ext4 salvage | ext2/ext3/ext4 naming from feature flags, extent trees, sparse holes, legacy block maps, directory walk, export + verify |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
@@ -77,7 +79,7 @@ Verify that:
 - editing `resume_offset` to half and re-running copies only the second half,
 - pointing the destination at a full filesystem exits `3` and creates no file.
 
-## 4. FAT salvage check
+## 4. FAT/exFAT salvage check
 
 FAT media can be built and salvaged entirely with files:
 
@@ -109,7 +111,35 @@ Verify that:
 
 `mformat`, `mcopy`, `mmd` and `mdel` are part of `mtools`.
 
-## 5. Hex finder check
+## 5. ext4 salvage check
+
+`mkfs.ext4` and `debugfs` can build and populate an image without root or a
+mount:
+
+```sh
+D=/tmp/ext4test; rm -rf "$D"; mkdir -p "$D"
+dd if=/dev/zero of="$D/ext4.img" bs=1M count=16 status=none
+/sbin/mkfs.ext4 -q -F "$D/ext4.img"
+printf 'hello from ext4\n' > "$D/hello.txt"
+head -c 5000 /dev/urandom > "$D/blob.bin"
+/sbin/debugfs -w -R "mkdir sub" "$D/ext4.img"
+/sbin/debugfs -w -R "write $D/hello.txt HELLO.TXT" "$D/ext4.img"
+/sbin/debugfs -w -R "write $D/blob.bin sub/BLOB.BIN" "$D/ext4.img"
+sectorscope-cli salvage "$D/ext4.img" --dest "$D/out"
+sectorscope-cli salvage "$D/ext4.img" --dest "$D/out" --export
+cmp "$D/hello.txt" "$D/out/live/HELLO.TXT"
+cmp "$D/blob.bin" "$D/out/live/sub/BLOB.BIN"
+sectorscope-cli verify "$D/out/sectorscope-fat-manifest.json"
+```
+
+Verify that:
+
+- the plan names the filesystem `ext4`, the block count and the volume label,
+- `lost+found` appears as an empty directory and both files are `ready`,
+- the exported files match the originals byte for byte,
+- verification is healthy and a re-run writes nothing.
+
+## 6. Hex finder check
 
 ```sh
 printf '\0\0Hello World\0HELLO WORLD\0' > /tmp/find.bin
@@ -123,7 +153,7 @@ Verify that offsets are byte-accurate, case folding is optional, printable-run
 mode ignores short runs, and the GUI **Hex / ASCII** tab lists hits and jumps
 to one when clicked.
 
-## 6. Health sweep check
+## 7. Health sweep check
 
 The health feature is read-only and needs no writes:
 
@@ -140,7 +170,7 @@ Verify that:
 - an unreadable drive reports the exact reason instead of a blank grade,
 - exit code is `1` when any drive is `WARNING`/`CRITICAL`.
 
-## 7. Forensics check
+## 8. Forensics check
 
 Partition tables and impact mapping both work on synthetic images:
 
@@ -170,7 +200,7 @@ Verify that:
 - the GUI **Forensics** tab runs both reports without blocking the window and
   the table scrolls within the pane.
 
-## 8. Verification, evidence and contact-sheet check
+## 9. Verification, evidence and contact-sheet check
 
 ```sh
 # after an export
@@ -198,7 +228,7 @@ Verify that:
 - **Recovery → Load thumbnails** shows recovered JPEG/PNG/GIF copies and skips
   undecodable files.
 
-## 9. Manual GUI check (X11)
+## 10. Manual GUI check (X11)
 
 ```sh
 WINIT_UNIX_BACKEND=x11 ./target/debug/sectorscope

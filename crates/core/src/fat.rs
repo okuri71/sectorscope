@@ -68,6 +68,8 @@ pub enum FatKind {
     Fat12,
     Fat16,
     Fat32,
+    Exfat,
+    Ext4,
 }
 
 impl FatKind {
@@ -76,6 +78,8 @@ impl FatKind {
             Self::Fat12 => "FAT12",
             Self::Fat16 => "FAT16",
             Self::Fat32 => "FAT32",
+            Self::Exfat => "exFAT",
+            Self::Ext4 => "ext4",
         }
     }
 }
@@ -106,6 +110,13 @@ pub struct FatInfo {
 
 impl FatInfo {
     pub fn cluster_offset(&self, cluster: u32) -> Option<u64> {
+        if self.kind == FatKind::Ext4 {
+            // ext4 plans use absolute block numbers as their "clusters".
+            if cluster >= self.cluster_count {
+                return None;
+            }
+            return Some(cluster as u64 * self.bytes_per_sector as u64);
+        }
         if cluster < 2 || cluster >= self.cluster_count + 2 {
             return None;
         }
@@ -175,6 +186,10 @@ pub struct DirRecord {
     pub path: String,
     pub kind: EntryKind,
     pub start_cluster: u32,
+    #[serde(default)]
+    pub data_length: u64,
+    #[serde(default)]
+    pub no_fat_chain: bool,
     pub modified: Option<String>,
     pub warnings: Vec<String>,
 }
@@ -182,6 +197,9 @@ pub struct DirRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FatEntry {
     pub id: usize,
+    /// exFAT `NoFatChain`: clusters are contiguous and the FAT is not used.
+    #[serde(default)]
+    pub no_fat_chain: bool,
     /// Logical path inside the filesystem, using the original name.
     pub path: String,
     pub name: String,
@@ -401,6 +419,19 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
+fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
 fn fixed_string(bytes: &[u8]) -> String {
     let end = bytes
         .iter()
@@ -412,6 +443,9 @@ fn fixed_string(bytes: &[u8]) -> String {
 pub fn parse_boot(boot: &[u8]) -> Result<FatInfo, FatError> {
     if boot.len() < 512 {
         return Err(FatError::NotFat("boot sector is shorter than 512 bytes".to_string()));
+    }
+    if &boot[3..11] == b"EXFAT   " {
+        return parse_exfat_boot(boot);
     }
     let bytes_per_sector = u16_at(boot, 0x0B) as u32;
     let sectors_per_cluster = boot[0x0D] as u32;
@@ -576,9 +610,145 @@ impl FatKind {
                 count.min(u32::MAX as u64) as u32
             }
             Self::Fat16 => (fat_bytes / 2).min(u32::MAX as u64) as u32,
-            Self::Fat32 => (fat_bytes / 4).min(u32::MAX as u64) as u32,
+            Self::Fat32 | Self::Exfat | Self::Ext4 => {
+                (fat_bytes / 4).min(u32::MAX as u64) as u32
+            }
         }
     }
+}
+
+/// exFAT keeps its geometry in a different boot sector layout. It is mapped
+/// onto [`FatInfo`] so the rest of the read planner can share cluster geometry
+/// and the export writer. For exFAT, `reserved_sectors` holds `FatOffset`
+/// (the sector where the FAT starts), because there is no reserved region.
+fn parse_exfat_boot(boot: &[u8]) -> Result<FatInfo, FatError> {
+    let sector_shift = boot[108];
+    let cluster_shift = boot[109];
+    if !(9..=12).contains(&sector_shift) {
+        return Err(FatError::NotFat(format!(
+            "implausible exFAT sector shift {sector_shift}"
+        )));
+    }
+    let bytes_per_sector = 1u32 << sector_shift;
+    if cluster_shift > 25 {
+        return Err(FatError::NotFat(format!(
+            "implausible exFAT cluster shift {cluster_shift}"
+        )));
+    }
+    let sectors_per_cluster = 1u32 << cluster_shift;
+    let cluster_size = bytes_per_sector.saturating_mul(sectors_per_cluster);
+    if !(512..=32 * 1024 * 1024).contains(&cluster_size) {
+        return Err(FatError::NotFat(format!(
+            "implausible exFAT cluster size {cluster_size}"
+        )));
+    }
+
+    let partition_offset = u64_at(boot, 64);
+    let total_sectors = u64_at(boot, 72);
+    let fat_offset = u32_at(boot, 80);
+    let fat_size_sectors = u32_at(boot, 84);
+    let first_data_sector = u32_at(boot, 88) as u64;
+    let cluster_count = u32_at(boot, 92);
+    let root_cluster = u32_at(boot, 96);
+    let volume_id = u32_at(boot, 100);
+    let revision = u16_at(boot, 104);
+    let num_fats = boot[110] as u32;
+    let percent_in_use = boot[112];
+
+    if total_sectors == 0 {
+        return Err(FatError::NotFat("exFAT volume length is zero".to_string()));
+    }
+    if fat_offset == 0 || fat_size_sectors == 0 {
+        return Err(FatError::NotFat("exFAT FAT geometry is zero".to_string()));
+    }
+    if !(1..=2).contains(&num_fats) {
+        return Err(FatError::NotFat(format!(
+            "implausible exFAT FAT count {num_fats}"
+        )));
+    }
+    if cluster_count == 0 {
+        return Err(FatError::Geometry(
+            "exFAT cluster count is zero".to_string(),
+        ));
+    }
+    if first_data_sector >= total_sectors {
+        return Err(FatError::Geometry(
+            "exFAT cluster heap starts beyond the volume".to_string(),
+        ));
+    }
+    let heap_sectors = cluster_count as u64 * sectors_per_cluster as u64;
+    if first_data_sector.saturating_add(heap_sectors) > total_sectors {
+        return Err(FatError::Geometry(format!(
+            "exFAT cluster heap ({heap_sectors} sectors) runs past the volume"
+        )));
+    }
+    let fat_end = fat_offset as u64 + fat_size_sectors as u64;
+    if fat_end > first_data_sector {
+        return Err(FatError::Geometry(
+            "exFAT FAT overlaps the cluster heap".to_string(),
+        ));
+    }
+    let fat_bytes = fat_size_sectors as u64 * bytes_per_sector as u64;
+    if fat_bytes > MAX_FAT_BYTES {
+        return Err(FatError::FatTooLarge(fat_bytes));
+    }
+    let max_resolvable = FatKind::Exfat.max_cluster(fat_bytes) as u64;
+    if cluster_count as u64 + 2 > max_resolvable {
+        return Err(FatError::Geometry(format!(
+            "{cluster_count} clusters do not fit in a {fat_bytes}-byte exFAT FAT"
+        )));
+    }
+
+    let mut warnings = Vec::new();
+    if boot[11..64].iter().any(|byte| *byte != 0) {
+        warnings.push("exFAT reserved boot bytes are not zero".to_string());
+    }
+    if revision != 0x0100 {
+        warnings.push(format!(
+            "exFAT revision {}.{} is newer than this reader",
+            revision >> 8,
+            revision & 0xFF
+        ));
+    }
+    if percent_in_use > 100 {
+        warnings.push(format!(
+            "exFAT percent-in-use value {percent_in_use} is out of range"
+        ));
+    }
+    if root_cluster < 2 || root_cluster >= cluster_count + 2 {
+        warnings.push(format!(
+            "exFAT root cluster {root_cluster} is outside the cluster heap"
+        ));
+    }
+    let boot_signature = boot.get(510) == Some(&0x55) && boot.get(511) == Some(&0xAA);
+    if !boot_signature {
+        warnings.push("boot sector is missing the 0x55AA signature".to_string());
+    }
+    let _ = partition_offset;
+
+    Ok(FatInfo {
+        kind: FatKind::Exfat,
+        bytes_per_sector,
+        sectors_per_cluster,
+        cluster_size,
+        // Repurposed: exFAT FAT offset in sectors (no reserved region).
+        reserved_sectors: fat_offset,
+        num_fats,
+        fat_size_sectors,
+        root_entries: 0,
+        total_sectors,
+        root_cluster,
+        first_data_sector,
+        cluster_count,
+        media: 0xF8,
+        volume_id,
+        volume_label: None,
+        oem: "EXFAT".to_string(),
+        fs_type_hint: "exFAT".to_string(),
+        hidden_sectors: partition_offset.min(u32::MAX as u64) as u32,
+        boot_signature,
+        warnings,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -593,7 +763,7 @@ struct Volume {
 
 impl Volume {
     fn open(target: &TargetInfo) -> Result<Self, FatError> {
-        let mut file = target.open()?;
+        let file = target.open()?;
         let mut boot = vec![0u8; 4096.min(target.size_bytes.max(512) as usize)];
         let read = read_exact_at(&file, &mut boot, 0)?;
         if read < 512 {
@@ -603,13 +773,30 @@ impl Volume {
             // Keep going: the boot sector is the authority, but add context.
         }
         let info = parse_boot(&boot)?;
-        let fat_offset = info.reserved_sectors as u64 * info.bytes_per_sector as u64;
-        let fat_len = info.fat_size_sectors as u64 * info.bytes_per_sector as u64;
-        if fat_len > MAX_FAT_BYTES {
-            return Err(FatError::FatTooLarge(fat_len));
+        Self::from_parts(file, info)
+    }
+
+    /// Open a target using geometry supplied by a non-FAT planner (ext4).
+    /// Only the FAT-family formats load a FAT; ext4 plans carry block runs.
+    fn open_with_info(target: &TargetInfo, info: &FatInfo) -> Result<Self, FatError> {
+        let file = target.open()?;
+        Self::from_parts(file, info.clone())
+    }
+
+    fn from_parts(mut file: File, info: FatInfo) -> Result<Self, FatError> {
+        let mut fat = Vec::new();
+        if matches!(
+            info.kind,
+            FatKind::Fat12 | FatKind::Fat16 | FatKind::Fat32 | FatKind::Exfat
+        ) {
+            let fat_offset = info.reserved_sectors as u64 * info.bytes_per_sector as u64;
+            let fat_len = info.fat_size_sectors as u64 * info.bytes_per_sector as u64;
+            if fat_len > MAX_FAT_BYTES {
+                return Err(FatError::FatTooLarge(fat_len));
+            }
+            fat = vec![0u8; fat_len as usize];
+            read_exact_at(&mut file, &mut fat, fat_offset)?;
         }
-        let mut fat = vec![0u8; fat_len as usize];
-        read_exact_at(&mut file, &mut fat, fat_offset)?;
         Ok(Self { file, info, fat })
     }
 
@@ -646,6 +833,19 @@ impl Volume {
                     self.fat[index + 3],
                 ]) & 0x0FFF_FFFF
             }
+            FatKind::Exfat => {
+                let index = cluster as usize * 4;
+                if index + 3 >= self.fat.len() {
+                    return 0;
+                }
+                u32::from_le_bytes([
+                    self.fat[index],
+                    self.fat[index + 1],
+                    self.fat[index + 2],
+                    self.fat[index + 3],
+                ])
+            }
+            FatKind::Ext4 => 0,
         }
     }
 
@@ -654,6 +854,8 @@ impl Volume {
             FatKind::Fat12 => value >= 0x0FF8,
             FatKind::Fat16 => value >= 0xFFF8,
             FatKind::Fat32 => value >= 0x0FFF_FFF8,
+            FatKind::Exfat => value >= 0xFFFF_FFF8,
+            FatKind::Ext4 => true,
         }
     }
 
@@ -662,6 +864,8 @@ impl Volume {
             FatKind::Fat12 => value == 0x0FF7,
             FatKind::Fat16 => value == 0xFFF7,
             FatKind::Fat32 => value == 0x0FFF_FFF7,
+            FatKind::Exfat => value == 0xFFFF_FFF7,
+            FatKind::Ext4 => false,
         }
     }
 
@@ -748,6 +952,36 @@ impl Volume {
         }
         Ok(out)
     }
+
+    /// Read a contiguous (NoFatChain) exFAT directory. The FAT is not
+    /// consulted, so the length comes from the stream extension.
+    fn read_dir_contiguous(&mut self, start_cluster: u32, data_length: u64) -> io::Result<Vec<u8>> {
+        if start_cluster < 2 || start_cluster >= self.info.cluster_count + 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory start cluster is outside the volume",
+            ));
+        }
+        let needed = self
+            .info
+            .clusters_for(data_length.max(1))
+            .max(1)
+            .min(self.info.cluster_count as u64);
+        let mut out = Vec::new();
+        for cluster in start_cluster..start_cluster.saturating_add(needed as u32) {
+            let offset = self
+                .info
+                .cluster_offset(cluster)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cluster out of range"))?;
+            let at = out.len();
+            out.resize(at + self.info.cluster_size as usize, 0);
+            self.read_bytes(offset, &mut out[at..])?;
+            if out.len() as u64 >= MAX_DIR_BYTES {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -760,6 +994,25 @@ struct Chain {
     invalid_next: bool,
     looped: bool,
     reached_limit: bool,
+}
+
+/// Synthesize the implicit chain of an exFAT NoFatChain file: the clusters are
+/// simply consecutive, so the FAT must not be consulted.
+fn contiguous_chain(start: u32, needed: u64, cluster_count: u32) -> Chain {
+    let mut chain = Chain::default();
+    if start < 2 || start >= cluster_count + 2 {
+        chain.invalid_start = true;
+        return chain;
+    }
+    let available = (cluster_count as u64 + 2).saturating_sub(start as u64);
+    let take = needed.min(available);
+    chain.clusters = (start..start.saturating_add(take as u32)).collect();
+    if take < needed {
+        chain.invalid_next = true;
+    } else {
+        chain.terminated = true;
+    }
+    chain
 }
 
 fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<usize> {
@@ -802,6 +1055,8 @@ struct RawDirEntry {
     attributes: u8,
     start_cluster: u32,
     size: u64,
+    data_length: u64,
+    no_fat_chain: bool,
     modified: Option<String>,
     deleted: bool,
     lfn_lost: bool,
@@ -877,6 +1132,8 @@ fn parse_directory(bytes: &[u8]) -> Vec<RawDirEntry> {
             attributes,
             start_cluster,
             size,
+            data_length: size,
+            no_fat_chain: false,
             modified,
             deleted,
             lfn_lost,
@@ -916,6 +1173,135 @@ fn short_name_checksum(name: &[u8]) -> u8 {
     sum
 }
 
+#[derive(Debug, Default)]
+struct ExfatSystemEntry {
+    kind: u8,
+    start_cluster: u32,
+    data_length: u64,
+}
+
+#[derive(Debug, Default)]
+struct ExfatDirScan {
+    entries: Vec<RawDirEntry>,
+    label: Option<String>,
+    system: Vec<ExfatSystemEntry>,
+}
+
+/// Parse exFAT directory entry sets. A file is one 0x85 entry followed by a
+/// stream extension (0x40) and one or more name entries (0x41). The in-use bit
+/// is 0x80, so clearing it marks a deleted entry without erasing its stream.
+fn parse_exfat_directory(bytes: &[u8]) -> ExfatDirScan {
+    let mut scan = ExfatDirScan::default();
+    let total = bytes.len() / 32;
+    let mut index = 0usize;
+    while index < total {
+        let chunk = &bytes[index * 32..index * 32 + 32];
+        let first = chunk[0];
+        if first == 0x00 {
+            break;
+        }
+        let in_use = first & 0x80 != 0;
+        let kind = first & 0x7F;
+        match kind {
+            0x01 | 0x02 => {
+                scan.system.push(ExfatSystemEntry {
+                    kind,
+                    start_cluster: u32_at(chunk, 20),
+                    data_length: u64_at(chunk, 24),
+                });
+                index += 1;
+                continue;
+            }
+            0x03 => {
+                let count = (chunk[1] as usize).min(11);
+                let units: Vec<u16> = (0..count)
+                    .map(|unit| u16::from_le_bytes([chunk[2 + unit * 2], chunk[3 + unit * 2]]))
+                    .collect();
+                let label = String::from_utf16_lossy(&units).trim().to_string();
+                if !label.is_empty() {
+                    scan.label = Some(label);
+                }
+                index += 1;
+                continue;
+            }
+            0x05 => {}
+            _ => {
+                index += 1;
+                continue;
+            }
+        }
+
+        let secondary_count = chunk[1] as usize;
+        let set_end = (index + 1 + secondary_count).min(total);
+        let mut first_cluster = 0u32;
+        let mut data_length = 0u64;
+        let mut no_fat_chain = false;
+        let mut name_units: Vec<u16> = Vec::new();
+        for secondary in bytes[(index + 1) * 32..set_end * 32].chunks_exact(32) {
+            match secondary[0] & 0x7F {
+                0x40 => {
+                    no_fat_chain = secondary[1] & 0x02 != 0;
+                    first_cluster = u32_at(secondary, 20);
+                    data_length = u64_at(secondary, 24);
+                }
+                0x41 => {
+                    let name_length = secondary[1] as usize;
+                    for unit in 0..15 {
+                        if name_units.len() >= name_length.max(1) {
+                            break;
+                        }
+                        let value = u16::from_le_bytes([
+                            secondary[2 + unit * 2],
+                            secondary[3 + unit * 2],
+                        ]);
+                        if value == 0 {
+                            break;
+                        }
+                        name_units.push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut name = String::from_utf16_lossy(&name_units);
+        if name.is_empty() {
+            name = format!("deleted_{first_cluster:010}");
+        }
+        let deleted = !in_use;
+        scan.entries.push(RawDirEntry {
+            name,
+            attributes: (u16_at(chunk, 4) & 0xFF) as u8,
+            start_cluster: first_cluster,
+            size: data_length,
+            data_length,
+            no_fat_chain,
+            modified: exfat_timestamp(u32_at(chunk, 14)),
+            deleted,
+            lfn_lost: deleted && name_units.is_empty(),
+        });
+        index = set_end.max(index + 1);
+    }
+    scan
+}
+
+fn exfat_timestamp(stamp: u32) -> Option<String> {
+    if stamp == 0 {
+        return None;
+    }
+    let second = ((stamp & 0x1F) * 2) as u32;
+    let minute = ((stamp >> 5) & 0x3F) as u32;
+    let hour = ((stamp >> 11) & 0x1F) as u32;
+    let day = ((stamp >> 16) & 0x1F) as u32;
+    let month = ((stamp >> 21) & 0x0F) as u32;
+    let year = 1980 + ((stamp >> 25) & 0x7F) as u32;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
+    ))
+}
+
 fn dos_timestamp(date: u16, time: u16) -> Option<String> {
     if date == 0 {
         return None;
@@ -943,6 +1329,7 @@ struct Walker<'a, F: FnMut(&SalvageSnapshot)> {
     entries: Vec<FatEntry>,
     directories: Vec<DirRecord>,
     visited_dirs: HashSet<u32>,
+    exfat_system: Vec<ExfatSystemEntry>,
     warnings: Vec<String>,
     cancel: &'a AtomicBool,
     meter: &'a mut Meter,
@@ -979,6 +1366,8 @@ impl<F: FnMut(&SalvageSnapshot)> Walker<'_, F> {
     fn walk_directory(
         &mut self,
         start_cluster: u32,
+        data_length: u64,
+        no_fat_chain: bool,
         parent: &str,
         depth: usize,
         kind: EntryKind,
@@ -995,20 +1384,37 @@ impl<F: FnMut(&SalvageSnapshot)> Walker<'_, F> {
             ));
             return Ok(());
         }
-        let bytes = self
-            .volume
-            .read_dir_raw(start_cluster, self.volume.info.cluster_count as u64)?;
-        self.walk_raw_directory(&bytes, parent, depth, kind)
+        if self.volume.info.kind == FatKind::Exfat {
+            let bytes = if no_fat_chain {
+                self.volume.read_dir_contiguous(start_cluster, data_length)?
+            } else {
+                self.volume
+                    .read_dir_raw(start_cluster, self.volume.info.cluster_count as u64)?
+            };
+            let scan = parse_exfat_directory(&bytes);
+            if parent.is_empty() {
+                if let Some(label) = scan.label.clone() {
+                    self.volume.info.volume_label = Some(label);
+                }
+                self.exfat_system.extend(scan.system);
+            }
+            self.walk_raw_directory(scan.entries, parent, depth, kind)
+        } else {
+            let bytes = self
+                .volume
+                .read_dir_raw(start_cluster, self.volume.info.cluster_count as u64)?;
+            self.walk_raw_directory(parse_directory(&bytes), parent, depth, kind)
+        }
     }
 
     fn walk_raw_directory(
         &mut self,
-        bytes: &[u8],
+        raws: Vec<RawDirEntry>,
         parent: &str,
         depth: usize,
         kind: EntryKind,
     ) -> Result<(), FatError> {
-        for raw in parse_directory(bytes) {
+        for raw in raws {
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -1034,6 +1440,8 @@ impl<F: FnMut(&SalvageSnapshot)> Walker<'_, F> {
                     path: path.clone(),
                     kind: entry_kind,
                     start_cluster: raw.start_cluster,
+                    data_length: raw.data_length,
+                    no_fat_chain: raw.no_fat_chain,
                     modified: raw.modified.clone(),
                     warnings: if raw.deleted {
                         vec!["deleted directory; contents may be partially reused".to_string()]
@@ -1042,7 +1450,14 @@ impl<F: FnMut(&SalvageSnapshot)> Walker<'_, F> {
                     },
                 });
                 if raw.start_cluster >= 2 {
-                    self.walk_directory(raw.start_cluster, &path, depth + 1, entry_kind)?;
+                    self.walk_directory(
+                        raw.start_cluster,
+                        raw.data_length,
+                        raw.no_fat_chain,
+                        &path,
+                        depth + 1,
+                        entry_kind,
+                    )?;
                 } else if raw.deleted {
                     self.warnings
                         .push(format!("{path}: deleted directory has no start cluster"));
@@ -1060,6 +1475,7 @@ impl<F: FnMut(&SalvageSnapshot)> Walker<'_, F> {
             }
             self.entries.push(FatEntry {
                 id: 0,
+                no_fat_chain: raw.no_fat_chain,
                 path,
                 name: raw.name,
                 kind: entry_kind,
@@ -1104,9 +1520,6 @@ where
             info.cluster_count
         ),
     ];
-    if let Some(label) = &info.volume_label {
-        notes.push(format!("Volume label: {label}"));
-    }
     for warning in &info.warnings {
         notes.push(format!("warning: {warning}"));
     }
@@ -1118,6 +1531,7 @@ where
         entries: Vec::new(),
         directories: Vec::new(),
         visited_dirs: HashSet::new(),
+        exfat_system: Vec::new(),
         warnings: Vec::new(),
         cancel,
         meter: &mut meter,
@@ -1125,9 +1539,9 @@ where
         last_emit: started,
     };
 
-    // Fixed root directory for FAT12/16; cluster chain for FAT32.
-    if info.kind == FatKind::Fat32 {
-        walker.walk_directory(info.root_cluster, "", 0, EntryKind::Live)?;
+    // Fixed root directory for FAT12/16; cluster chain for FAT32 and exFAT.
+    if matches!(info.kind, FatKind::Fat32 | FatKind::Exfat) {
+        walker.walk_directory(info.root_cluster, 0, false, "", 0, EntryKind::Live)?;
     } else {
         let offset = (info.reserved_sectors as u64
             + info.num_fats as u64 * info.fat_size_sectors as u64)
@@ -1135,15 +1549,22 @@ where
         let length = info.root_entries as u64 * 32;
         let mut bytes = vec![0u8; length as usize];
         read_exact_at(&walker.volume.file, &mut bytes, offset)?;
-        walker.walk_raw_directory(&bytes, "", 0, EntryKind::Live)?;
+        walker.walk_raw_directory(parse_directory(&bytes), "", 0, EntryKind::Live)?;
     }
 
     let Walker {
         entries,
         directories,
+        exfat_system,
         warnings,
         ..
     } = walker;
+
+    // The walker may have found the exFAT volume label in the root directory.
+    let info = volume.info.clone();
+    if let Some(label) = &info.volume_label {
+        notes.push(format!("Volume label: {label}"));
+    }
 
     if cancel.load(Ordering::Relaxed) {
         let sample = meter.observe(Stage::Salvaging, entries.len() as u64, None);
@@ -1166,6 +1587,7 @@ where
     // where a live file has not reused the cluster.
     let mut claimed = vec![false; info.cluster_count as usize + 2];
     claim_directories(&mut claimed, &directories, &volume);
+    claim_exfat_system(&mut claimed, &exfat_system, &volume);
     for entry in entries.iter_mut().filter(|entry| entry.kind == EntryKind::Live) {
         evaluate_entry(entry, &volume, &mut claimed, true, &mut warnings);
     }
@@ -1192,10 +1614,15 @@ where
     }
 
     if options.lost_chains {
-        let lost = find_lost_chains(&volume, &claimed);
+        let lost = if info.kind == FatKind::Exfat {
+            find_lost_chains_exfat(&mut volume, &claimed, &exfat_system)
+        } else {
+            find_lost_chains(&volume, &claimed)
+        };
         for (index, (start, count)) in lost.into_iter().enumerate() {
             entries.push(FatEntry {
                 id: 0,
+                no_fat_chain: false,
                 path: format!("lost+found/lost_{start:010}.bin"),
                 name: format!("lost_{start:010}.bin"),
                 kind: EntryKind::LostChain,
@@ -1292,7 +1719,7 @@ fn empty_plan(
 }
 
 fn claim_directories(claimed: &mut [bool], directories: &[DirRecord], volume: &Volume) {
-    if volume.info.kind == FatKind::Fat32 {
+    if matches!(volume.info.kind, FatKind::Fat32 | FatKind::Exfat) {
         let chain = volume.chain(volume.info.root_cluster, volume.info.cluster_count as u64);
         for cluster in chain.clusters {
             mark(claimed, cluster);
@@ -1345,7 +1772,15 @@ fn evaluate_entry(
         warnings.push(format!("{}: no starting cluster", entry.path));
         return;
     }
-    let chain = volume.chain(entry.start_cluster, needed.max(1));
+    let chain = if entry.no_fat_chain {
+        contiguous_chain(
+            entry.start_cluster,
+            needed.max(1),
+            volume.info.cluster_count,
+        )
+    } else {
+        volume.chain(entry.start_cluster, needed.max(1))
+    };
     if chain.invalid_start {
         entry.state = EntryState::Overwritten;
         entry.recoverable_size = 0;
@@ -1455,6 +1890,76 @@ fn totals(entries: &[FatEntry]) -> SalvageTotals {
         }
     }
     totals
+}
+
+fn claim_exfat_system(
+    claimed: &mut [bool],
+    system: &[ExfatSystemEntry],
+    volume: &Volume,
+) {
+    for entry in system {
+        if entry.start_cluster < 2 || entry.data_length == 0 {
+            continue;
+        }
+        let count = volume
+            .info
+            .clusters_for(entry.data_length)
+            .min(volume.info.cluster_count as u64);
+        for cluster in entry.start_cluster..entry.start_cluster.saturating_add(count as u32) {
+            mark(claimed, cluster);
+        }
+    }
+}
+
+/// Read the exFAT allocation bitmap into a per-cluster table.
+fn exfat_allocation(volume: &mut Volume, system: &[ExfatSystemEntry]) -> Option<Vec<bool>> {
+    let bitmap = system.iter().find(|entry| entry.kind == 0x01)?;
+    if bitmap.start_cluster < 2 || bitmap.data_length == 0 {
+        return None;
+    }
+    let bytes = volume
+        .read_dir_contiguous(bitmap.start_cluster, bitmap.data_length)
+        .ok()?;
+    let total = volume.info.cluster_count as usize + 2;
+    let mut allocated = vec![false; total];
+    for (index, cluster) in (2..total).enumerate() {
+        let byte = *bytes.get(index / 8)?;
+        allocated[cluster] = byte & (1 << (index % 8)) != 0;
+    }
+    Some(allocated)
+}
+
+fn find_lost_chains_exfat(
+    volume: &mut Volume,
+    claimed: &[bool],
+    system: &[ExfatSystemEntry],
+) -> Vec<(u32, u32)> {
+    let Some(allocated) = exfat_allocation(volume, system) else {
+        // Without a readable bitmap the FAT is the only clue; NoFatChain
+        // files are invisible there, but real chains are still useful.
+        return find_lost_chains(volume, claimed);
+    };
+    let mut runs = Vec::new();
+    let mut start = None;
+    for cluster in 2..volume.info.cluster_count + 2 {
+        let owned = claimed.get(cluster as usize).copied().unwrap_or(true);
+        let is_lost = allocated
+            .get(cluster as usize)
+            .copied()
+            .unwrap_or(false)
+            && !owned;
+        if is_lost {
+            if start.is_none() {
+                start = Some(cluster);
+            }
+        } else if let Some(first) = start.take() {
+            runs.push((first, cluster - first));
+        }
+    }
+    if let Some(first) = start {
+        runs.push((first, volume.info.cluster_count + 2 - first));
+    }
+    runs
 }
 
 fn find_lost_chains(volume: &Volume, claimed: &[bool]) -> Vec<(u32, u32)> {
@@ -1671,9 +2176,13 @@ where
     let mut remaining = entry.bytes_to_write();
     let mut cancelled = false;
     let mut buffer = vec![0u8; volume.info.cluster_size as usize];
+    // A run starting at cluster 0 is a sparse hole (ext4); write zeros instead
+    // of reading the source. FAT/exFAT never produce cluster 0.
+    let zero_buffer = vec![0u8; volume.info.cluster_size as usize];
     let mut last_emit = Instant::now() - Duration::from_secs(1);
 
     'outer: for run in &entry.runs {
+        let zero_run = run.start == 0;
         for cluster in run.start..run.start.saturating_add(run.count) {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
@@ -1683,23 +2192,30 @@ where
             if take == 0 {
                 break 'outer;
             }
-            if let Err(error) = volume.read_cluster_into(cluster, &mut buffer) {
-                record.error = Some(format!("read failed at cluster {cluster}: {error}"));
-                let _ = output.flush();
-                let _ = output.sync_all();
-                drop(output);
-                let _ = std::fs::rename(&part, export_path);
-                record.state = EntryState::Partial;
-                return Ok((record, false));
+            if !zero_run {
+                if let Err(error) = volume.read_cluster_into(cluster, &mut buffer) {
+                    record.error = Some(format!("read failed at cluster {cluster}: {error}"));
+                    let _ = output.flush();
+                    let _ = output.sync_all();
+                    drop(output);
+                    let _ = std::fs::rename(&part, export_path);
+                    record.state = EntryState::Partial;
+                    return Ok((record, false));
+                }
             }
-            if let Err(error) = output.write_all(&buffer[..take]) {
+            let bytes = if zero_run {
+                &zero_buffer[..take]
+            } else {
+                &buffer[..take]
+            };
+            if let Err(error) = output.write_all(bytes) {
                 let _ = std::fs::remove_file(&part);
                 record.written_size = 0;
                 record.crc32 = 0;
                 record.error = Some(format!("write failed: {error}"));
                 return Ok((record, false));
             }
-            crc.update(&buffer[..take]);
+            crc.update(bytes);
             remaining -= take as u64;
             record.written_size += take as u64;
             let sample = meter.observe(
@@ -1793,7 +2309,7 @@ where
 
     let started = Instant::now();
     let started_at = util::now_rfc3339();
-    let mut volume = Volume::open(target)?;
+    let mut volume = Volume::open_with_info(target, &plan.fat)?;
     let tree = tree_path(destination);
     let manifest = manifest_path(destination);
     std::fs::create_dir_all(destination)?;
@@ -2238,6 +2754,10 @@ mod tests {
         buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
+    fn set_u64(buffer: &mut [u8], offset: usize, value: u64) {
+        buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
     fn fat16_set(image: &mut [u8], cluster: u16, value: u16) {
         let offset = RESERVED * SECTOR + cluster as usize * 2;
         set_u16(image, offset, value);
@@ -2586,5 +3106,265 @@ mod tests {
         assert_eq!(lost[0].start_cluster, 7);
         assert_eq!(lost[0].runs[0].count, 2);
         assert_eq!(lost[0].size, 1024);
+    }
+
+    // -- exFAT ------------------------------------------------------------
+
+    const EX_SECTOR: usize = 512;
+    const EX_TOTAL: usize = 2048;
+    const EX_SPC: usize = 8;
+    const EX_FAT_OFF: usize = 1;
+    const EX_HEAP: usize = 32;
+    const EX_CLUSTERS: u32 = 100;
+    const EX_ROOT: u32 = 2;
+    const EX_BITMAP: u32 = 3;
+
+    fn exfat_cluster_offset(cluster: u32) -> usize {
+        (EX_HEAP + (cluster as usize - 2) * EX_SPC) * EX_SECTOR
+    }
+
+    fn exfat_set_fat(image: &mut [u8], cluster: u32, value: u32) {
+        set_u32(image, EX_FAT_OFF * EX_SECTOR + cluster as usize * 4, value);
+    }
+
+    fn exfat_file_set(
+        root: &mut [u8],
+        pos: &mut usize,
+        name: &str,
+        cluster: u32,
+        size: u64,
+        no_fat_chain: bool,
+        deleted: bool,
+    ) {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let name_length = units.len();
+        let mut primary = [0u8; 32];
+        primary[0] = if deleted { 0x05 } else { 0x85 };
+        primary[1] = (1 + name_length.div_ceil(15)) as u8;
+        set_u16(&mut primary, 4, 0x20);
+        root[*pos..*pos + 32].copy_from_slice(&primary);
+        *pos += 32;
+
+        let mut stream = [0u8; 32];
+        stream[0] = if deleted { 0x40 } else { 0xC0 };
+        stream[1] = if no_fat_chain { 0x02 } else { 0x01 };
+        stream[3] = name_length as u8;
+        set_u64(&mut stream, 8, size);
+        set_u32(&mut stream, 20, cluster);
+        set_u64(&mut stream, 24, size);
+        root[*pos..*pos + 32].copy_from_slice(&stream);
+        *pos += 32;
+
+        for (index, chunk) in units.chunks(15).enumerate() {
+            let mut entry = [0u8; 32];
+            entry[0] = if deleted { 0x41 } else { 0xC1 };
+            entry[1] = chunk.len() as u8;
+            for (unit, value) in chunk.iter().enumerate() {
+                entry[2 + unit * 2..4 + unit * 2].copy_from_slice(&value.to_le_bytes());
+            }
+            let _ = index;
+            root[*pos..*pos + 32].copy_from_slice(&entry);
+            *pos += 32;
+        }
+    }
+
+    fn build_exfat(path: &Path) -> Vec<u8> {
+        let mut image = vec![0u8; EX_TOTAL * EX_SECTOR];
+        image[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        image[3..11].copy_from_slice(b"EXFAT   ");
+        set_u64(&mut image, 64, 0);
+        set_u64(&mut image, 72, EX_TOTAL as u64);
+        set_u32(&mut image, 80, EX_FAT_OFF as u32);
+        set_u32(&mut image, 84, 1);
+        set_u32(&mut image, 88, EX_HEAP as u32);
+        set_u32(&mut image, 92, EX_CLUSTERS);
+        set_u32(&mut image, 96, EX_ROOT);
+        set_u32(&mut image, 100, 0x1234_5678);
+        set_u16(&mut image, 104, 0x0100);
+        image[108] = 9;
+        image[109] = 3;
+        image[110] = 1;
+        image[111] = 0x80;
+        image[112] = 5;
+        image[510] = 0x55;
+        image[511] = 0xAA;
+
+        let eoc = 0xFFFF_FFFFu32;
+        exfat_set_fat(&mut image, EX_ROOT, eoc);
+        exfat_set_fat(&mut image, EX_BITMAP, eoc);
+        exfat_set_fat(&mut image, 6, 8);
+        exfat_set_fat(&mut image, 8, eoc);
+
+        let bitmap_len = (EX_CLUSTERS as usize).div_ceil(8);
+        let mut bitmap = vec![0u8; bitmap_len];
+        for cluster in [EX_ROOT, EX_BITMAP, 4, 6, 8] {
+            let index = (cluster - 2) as usize;
+            bitmap[index / 8] |= 1 << (index % 8);
+        }
+        let offset = exfat_cluster_offset(EX_BITMAP);
+        image[offset..offset + bitmap_len].copy_from_slice(&bitmap);
+
+        let mut root = vec![0u8; EX_SPC * EX_SECTOR];
+        let mut pos = 0usize;
+        let label: Vec<u16> = "SYNTH".encode_utf16().collect();
+        let mut label_entry = [0u8; 32];
+        label_entry[0] = 0x83;
+        label_entry[1] = label.len() as u8;
+        for (index, value) in label.iter().enumerate() {
+            label_entry[2 + index * 2..4 + index * 2].copy_from_slice(&value.to_le_bytes());
+        }
+        root[pos..pos + 32].copy_from_slice(&label_entry);
+        pos += 32;
+
+        let mut bitmap_entry = [0u8; 32];
+        bitmap_entry[0] = 0x81;
+        set_u32(&mut bitmap_entry, 20, EX_BITMAP);
+        set_u64(&mut bitmap_entry, 24, bitmap_len as u64);
+        root[pos..pos + 32].copy_from_slice(&bitmap_entry);
+        pos += 32;
+
+        exfat_file_set(&mut root, &mut pos, "HELLO.TXT", 4, 600, true, false);
+        exfat_file_set(&mut root, &mut pos, "GONE.BIN", 5, 700, true, true);
+        exfat_file_set(&mut root, &mut pos, "FRAG.BIN", 6, 5000, false, false);
+        root[pos..pos + 32].fill(0);
+
+        let offset = exfat_cluster_offset(EX_ROOT);
+        image[offset..offset + root.len()].copy_from_slice(&root);
+
+        let payload = |cluster: u32, size: usize| -> Vec<u8> {
+            (0..size)
+                .map(|index| ((index * 7 + cluster as usize) % 251) as u8)
+                .collect()
+        };
+        let hello = payload(4, 600);
+        let offset = exfat_cluster_offset(4);
+        image[offset..offset + hello.len()].copy_from_slice(&hello);
+        let gone = payload(5, 700);
+        let offset = exfat_cluster_offset(5);
+        image[offset..offset + gone.len()].copy_from_slice(&gone);
+        let frag = payload(6, 5000);
+        let first = exfat_cluster_offset(6);
+        image[first..first + EX_SPC * EX_SECTOR]
+            .copy_from_slice(&frag[..EX_SPC * EX_SECTOR]);
+        let second = exfat_cluster_offset(8);
+        image[second..second + frag.len() - EX_SPC * EX_SECTOR]
+            .copy_from_slice(&frag[EX_SPC * EX_SECTOR..]);
+
+        std::fs::write(path, &image).unwrap();
+        image
+    }
+
+    #[test]
+    fn parses_exfat_boot_and_plans_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("exfat.img");
+        build_exfat(&source);
+        let target = device::inspect_target(&source).unwrap();
+        let options = test_options(dir.path());
+        let cancel = AtomicBool::new(false);
+        let plan = plan(&target, &options, &cancel, |_| {}).unwrap();
+
+        assert_eq!(plan.fat.kind, FatKind::Exfat);
+        assert_eq!(plan.fat.volume_label.as_deref(), Some("SYNTH"));
+        assert_eq!(plan.fat.cluster_count, EX_CLUSTERS);
+        assert_eq!(plan.entries.len(), 3);
+
+        let hello = plan
+            .entries
+            .iter()
+            .find(|entry| entry.path == "HELLO.TXT")
+            .unwrap();
+        assert!(hello.no_fat_chain);
+        assert_eq!(hello.state, EntryState::Ready);
+        assert_eq!(hello.size, 600);
+
+        let gone = plan
+            .entries
+            .iter()
+            .find(|entry| entry.path == "GONE.BIN")
+            .unwrap();
+        assert_eq!(gone.kind, EntryKind::Deleted);
+        assert_eq!(gone.state, EntryState::Ready);
+        assert_eq!(gone.size, 700);
+
+        let frag = plan
+            .entries
+            .iter()
+            .find(|entry| entry.path == "FRAG.BIN")
+            .unwrap();
+        assert!(!frag.no_fat_chain);
+        assert_eq!(frag.runs.len(), 2);
+        assert_eq!((frag.runs[0].start, frag.runs[0].count), (6, 1));
+        assert_eq!((frag.runs[1].start, frag.runs[1].count), (8, 1));
+        assert_eq!(frag.recoverable_size, 5000);
+    }
+
+    #[test]
+    fn exports_and_verifies_exfat_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("exfat.img");
+        let image = build_exfat(&source);
+        let destination = dir.path().join("out");
+        std::fs::create_dir(&destination).unwrap();
+        let target = device::inspect_target(&source).unwrap();
+        let options = test_options(&destination);
+        let cancel = AtomicBool::new(false);
+        let plan = plan(&target, &options, &cancel, |_| {}).unwrap();
+        let report = export(&target, &plan, &cancel, |_| {}).unwrap();
+
+        assert_eq!(report.bytes_written, 600 + 700 + 5000);
+        assert_eq!(report.failures, 0);
+        let hello_offset = exfat_cluster_offset(4);
+        assert_eq!(
+            std::fs::read(destination.join("live/HELLO.TXT")).unwrap(),
+            image[hello_offset..hello_offset + 600]
+        );
+        let mut expected_frag = Vec::new();
+        let first = exfat_cluster_offset(6);
+        expected_frag.extend_from_slice(&image[first..first + EX_SPC * EX_SECTOR]);
+        let second = exfat_cluster_offset(8);
+        expected_frag.extend_from_slice(&image[second..second + 5000 - EX_SPC * EX_SECTOR]);
+        assert_eq!(
+            std::fs::read(destination.join("live/FRAG.BIN")).unwrap(),
+            expected_frag
+        );
+        assert_eq!(
+            std::fs::read(destination.join("deleted/GONE.BIN")).unwrap().len(),
+            700
+        );
+
+        let verify = verify_export(&report.manifest_path).unwrap();
+        assert_eq!(verify.checked, 3);
+        assert_eq!(verify.ok, 3);
+        assert!(verify.healthy());
+    }
+
+    #[test]
+    fn exfat_lost_chains_use_the_allocation_bitmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("exfat.img");
+        let mut image = build_exfat(&source);
+        let bitmap_offset = exfat_cluster_offset(EX_BITMAP);
+        for cluster in [9u32, 10] {
+            let index = (cluster - 2) as usize;
+            image[bitmap_offset + index / 8] |= 1 << (index % 8);
+            let offset = exfat_cluster_offset(cluster);
+            image[offset..offset + EX_SECTOR].fill(0xA5);
+        }
+        std::fs::write(&source, &image).unwrap();
+
+        let target = device::inspect_target(&source).unwrap();
+        let mut options = test_options(dir.path());
+        options.lost_chains = true;
+        let cancel = AtomicBool::new(false);
+        let plan = plan(&target, &options, &cancel, |_| {}).unwrap();
+        let lost: Vec<&FatEntry> = plan
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::LostChain)
+            .collect();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].start_cluster, 9);
+        assert_eq!(lost[0].runs[0].count, 2);
     }
 }

@@ -181,6 +181,11 @@ pub fn from_plan(plan: &SalvagePlan, spans: &[MediaSpan], options: &ImpactOption
         let mut run_base = 0u64;
         for run in &entry.runs {
             let run_length = run.count as u64 * cluster_size;
+            if run.start == 0 {
+                // Sparse hole in an ext4 plan: no source bytes to map.
+                run_base += run_length;
+                continue;
+            }
             let run_start = plan.fat.cluster_offset(run.start);
             if let Some(run_start) = run_start {
                 for span in spans {
@@ -329,6 +334,7 @@ mod tests {
     fn entry(id: usize, path: &str, run_start: u32, run_count: u32, size: u64) -> crate::fat::FatEntry {
         crate::fat::FatEntry {
             id,
+            no_fat_chain: false,
             path: path.to_string(),
             name: path.to_string(),
             kind: EntryKind::Live,

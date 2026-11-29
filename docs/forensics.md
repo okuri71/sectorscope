@@ -59,8 +59,8 @@ drive while data is still being recovered from it.
 
 ## Bad-sector → file impact
 
-A surface scan says *where* the media failed. A FAT salvage plan says *which
-clusters* each file owns. `impact` joins the two:
+A surface scan says *where* the media failed. A salvage plan says *which
+clusters or blocks* each file owns. `impact` joins the two:
 
 ```sh
 # after a scan and a plan
@@ -77,13 +77,13 @@ sectorscope-cli impact /dev/sdb1 --scan scan.json --image-map disk.img.map.json 
 ```
 
 If neither `--scan` nor `--image-map` is supplied there is nothing to map, so the
-command refuses. If no `--salvage-plan` is supplied, a FAT plan is built
-read-only from the target first; other filesystems need a saved plan or the
-image-first route.
+command refuses. If no `--salvage-plan` is supplied, a FAT/exFAT/ext4 plan is
+built read-only from the target first; other filesystems need a saved plan or
+the image-first route.
 
 The GUI equivalent is the **Forensics** tab → *Map damage to files*. It uses the
 last in-memory scan automatically, falls back to `<target>.map.json`, and reuses
-the plan from the FAT salvage tab when one exists.
+the plan from the Filesystem salvage tab when one exists.
 
 ### Output
 
@@ -116,8 +116,8 @@ ranges touched no known file (but they are still real media damage).
 - Mapping is per cluster. A bad range inside one cluster is charged to every
   file that owns that cluster; FAT normally has one owner, but a duplicated
   chain is reported rather than hidden.
-- Only filesystems with a parser can be mapped. FAT12/16/32 is the first; the
-  same join will work for exFAT and ext4 once their plan types exist.
+- Only filesystems with a parser can be mapped: FAT12/16/32, exFAT and ext2/3/4
+  today, NTFS once its reader lands.
 - `slow` is advisory: those bytes are readable *now* but may fail later. The
   default includes them; `--no-slow` restricts the report to hard failures.
 

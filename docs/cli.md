@@ -163,8 +163,7 @@ extends past the end of the target, and overlapping ranges. Gaps of at least
 
 ### `impact <target>`
 
-Join bad/slow media ranges with the files that own them, using a FAT salvage
-plan.
+Join bad/slow media ranges with the files that own them, using a salvage plan.
 
 ```sh
 sectorscope-cli impact /dev/sdb1 --scan scan.json --salvage-plan plan.json
@@ -230,8 +229,9 @@ missing. See [evidence.md](evidence.md).
 
 ### `salvage <target> --dest DIR`
 
-Plan and export a FAT12/16/32 filesystem from a device or image, export-first.
-Without `--export` it only prints the plan and the space requirement.
+Plan and export a FAT12/16/32, exFAT or ext2/3/4 filesystem from a device or
+image, export-first. The filesystem is detected from the boot sector. Without
+`--export` it only prints the plan and the space requirement.
 
 ```sh
 # plan only

@@ -31,8 +31,8 @@ Exit code `1` means at least one file is not `ok`. A mismatch can mean media
 rot in the export, a faulty copy to another disk, or a deliberate edit; the
 matter is reported, not "fixed".
 
-The GUI exposes the same check as **FAT salvage → Export result → Re-verify
-export**. The table lists every non-ok file with its expected size, CRC and
+The GUI exposes the same check as **Filesystem salvage → Export result →
+Re-verify export**. The table lists every non-ok file with its expected size, CRC and
 path.
 
 Like the export itself, verification never needs the damaged source. Copy the

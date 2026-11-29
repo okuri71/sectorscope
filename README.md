@@ -68,9 +68,9 @@ It ships two front-ends over one shared library:
   `fsck.minix`, `fsck.hfsplus` — read-only first, repair only behind explicit
   gates. Encrypted, RAID, LVM and ZFS targets get safe guidance instead of
   dangerous automation.
-- **Export-first FAT salvage** – plan a FAT12/16/32 filesystem read-only, list live, deleted and orphaned files with a ready/partial/overwritten state, state the exact export space needed, then write a verified tree into `live/`, `deleted/` and `lost+found/` with a CRC32-checked, crash-safe, resumable manifest. The GUI **FAT salvage** tab and `sectorscope-cli salvage` share the engine.
+- **Export-first filesystem salvage** – plan a FAT12/16/32, exFAT or ext2/3/4 filesystem read-only, list recoverable files with a ready/partial/overwritten state, state the exact export space needed, then write a verified tree into `live/`, `deleted/` and `lost+found/` with a CRC32-checked, crash-safe, resumable manifest. exFAT handles `NoFatChain` contiguous files, FAT-chained fragments, UTF-16 names and bitmap-based orphan detection; ext4 handles inode trees, extent maps and sparse holes. The GUI **Filesystem salvage** tab and `sectorscope-cli salvage` share the engine.
 - **Partition-table forensics** – read the MBR, extended EBR chain and GPT primary/backup headers, validate CRC32s, name known partition types, flag hidden/protective slots, and report gaps, overlaps and out-of-range partitions without editing anything.
-- **Bad-sector → filename impact** – join a scan or image map with a FAT salvage plan to name every file that owns damaged bytes, with per-file overlap offsets, `intact`/`slow`/`damaged`/`destroyed` states and an unassigned-byte count for metadata-only damage.
+- **Bad-sector → filename impact** – join a scan or image map with a salvage plan to name every file that owns damaged bytes, with per-file overlap offsets, `intact`/`slow`/`damaged`/`destroyed` states and an unassigned-byte count for metadata-only damage.
 - **Verification and evidence bundles** – re-hash an exported tree against its manifest (`verify`), then collect scan, map, partition, impact, salvage, verification and SMART reports into one folder with a CRC32 index and README (`evidence`). Recovered images can be previewed as a bounded contact sheet.
 - **Recovery by filetype** – read-only signature survey for JPEG, PNG, PDF,
   ZIP/OOXML and GIF, with per-type counts, complete/unclosed sizes, and an
@@ -131,7 +131,7 @@ Start at [docs/README.md](docs/README.md):
 - [Safety model](docs/safety.md)
 - [CLI reference](docs/cli.md)
 - [Recovery: types, estimates, limits](docs/recovery.md)
-- [FAT salvage: export first](docs/fat-salvage.md)
+- [Filesystem salvage: export first](docs/fat-salvage.md)
 - [Forensics: partitions and file impact](docs/forensics.md)
 - [Verification, evidence and contact sheets](docs/evidence.md)
 - [Platform support matrix](docs/platforms.md)

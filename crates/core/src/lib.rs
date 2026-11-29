@@ -12,6 +12,7 @@
 pub mod carve;
 pub mod device;
 pub mod evidence;
+pub mod ext4;
 pub mod fat;
 pub mod fs;
 pub mod hex;
@@ -22,6 +23,7 @@ pub mod partition;
 pub mod progress;
 pub mod report;
 pub mod safety;
+pub mod salvage;
 pub mod scan;
 pub mod smart;
 pub mod space;

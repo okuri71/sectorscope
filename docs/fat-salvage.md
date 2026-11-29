@@ -1,4 +1,4 @@
-# FAT salvage: export first, then repair
+# Filesystem salvage: export first, then repair
 
 SectorScope's filesystem fixer never edits the damaged volume first. It reads
 the filesystem once, **exports** every recoverable file and all the metadata it
@@ -11,9 +11,9 @@ next attempt.
 plan → space preflight → export → verify → (later) fix from the export
 ```
 
-This page describes the M3 implementation: FAT12, FAT16 and FAT32. exFAT,
-ext2/3/4 and NTFS build on the same plan/export/verify skeleton and are the
-next milestone; HFS+ comes last and APFS is out of scope for rebuilds.
+This page describes the implemented readers: FAT12, FAT16, FAT32, exFAT and
+ext2/3/4. NTFS builds on the same plan/export/verify skeleton and is the next
+milestone; HFS+ comes last and APFS is out of scope for rebuilds.
 
 ## Why export first
 
@@ -34,14 +34,53 @@ next milestone; HFS+ comes last and APFS is out of scope for rebuilds.
 | FAT12 | Done | Floppy/legacy media, small volumes |
 | FAT16 | Done | Small cards, DOS-era volumes |
 | FAT32 | Done | Large cards, USB sticks; 4 GiB per-file limit |
-| exFAT | Planned | Not yet parsed |
-| ext2/3/4 | Planned | Native tooling for the fix stage |
+| exFAT | Done | Entry sets, `NoFatChain` contiguous files, FAT-chained files, allocation bitmap, deleted entries |
+| ext2/3/4 | Done | Inode tree, extents, sparse holes, legacy block maps; live entries only |
 | NTFS | Planned | Export/preview before any write |
 | HFS+ | Last | After the tractable formats |
 | APFS | Out of scope | No rebuild; export guidance only |
 
-If the boot sector is not FAT, the command stops with a clear message and
-suggests imaging the source and using a filesystem-specific tool.
+If the boot sector matches neither FAT, exFAT nor ext4, the command stops with
+a clear message and suggests imaging the source and using a
+filesystem-specific tool.
+
+### exFAT specifics
+
+exFAT stores each file as a set of 32-byte entries: a primary `0x85` entry, a
+`0xC0` stream extension and one or more `0xC1` name entries. Clearing the
+in-use bit (`0x80`) marks the set deleted, so the stream extension and the
+UTF-16 name survive. The reader also handles:
+
+- `NoFatChain` files, whose clusters are contiguous and whose FAT entries are
+  not meaningful — the run is derived from the stream length instead;
+- fragmented files that do use a 32-bit FAT chain;
+- the allocation bitmap (`0x81`) for orphan detection, because a contiguous
+  file has no usable FAT chain;
+- the volume label (`0x83`) and the upcase-table/bitmap system entries, which
+  are claimed before deleted files are evaluated.
+
+### ext2/3/4 specifics
+
+ext4 is inode-based. The planner walks the inode tree from inode 2, converts
+each file's extent tree into ordered block runs, and hands them to the same
+export writer as the FAT reader. It also handles:
+
+- **legacy block maps** — ext2/ext3 files (and ext4 files without the extent
+  flag) use direct, single, double and triple indirect pointers instead;
+- **sparse holes** — a gap between extents is exported as zeros, so a sparse
+  file keeps its declared size without reading the source;
+- **unwritten extents** — allocated but never-written ranges are exported as
+  zeros rather than stale media content;
+- **64-bit block numbers** — the high half of the block count, group
+  descriptor and extent start fields is read when the `64bit` feature is set;
+- **ext2 vs ext3 vs ext4 naming** — derived from the journal, extent, 64-bit
+  and `meta_bg` feature flags, and shown in the plan.
+
+Deleted inodes are not recovered: their directory entry is gone, and guessing
+from unallocated inode-table slots is a different tool. Inline-data files are
+reported but not exported, and a volume with the encrypt feature warns that
+encrypted names stay unreadable. Symlinks and device/fifo/socket inodes are
+counted and skipped.
 
 ## What the plan contains
 
@@ -205,7 +244,8 @@ current path. `--json-progress` (global) emits NDJSON snapshots.
 
 ## GUI
 
-The **FAT salvage** tab mirrors the CLI:
+The **Filesystem salvage** tab mirrors the CLI and auto-detects FAT, exFAT or
+ext4 from the boot region:
 
 1. choose a destination directory;
 2. toggle deleted entries, orphaned chains, overwritten placeholders,
@@ -223,9 +263,13 @@ The **FAT salvage** tab mirrors the CLI:
   the tool marks this instead of guessing.
 - **FAT32 caps a single file at 4 GiB**; the plan reports this as a blocker.
 - **Lost chains have no name or length**; each is exported as a raw blob from
-  its start cluster to the end of its allocation run.
-- **Only FAT is parsed today.** Other filesystems still use the read-only
-  check/repair plans and raw carving.
+  its start cluster to the end of its allocation run. exFAT orphan detection
+  depends on a readable allocation bitmap; without one it falls back to the
+  FAT chain and misses contiguous orphans.
+- **ext2/3/4 recovery covers live entries only.** Deleted inodes, inline data
+  and encrypted names are reported honestly instead of guessed.
+- **NTFS is not parsed yet.** It still uses the read-only check/repair plans
+  and raw carving.
 
 ## Related
 

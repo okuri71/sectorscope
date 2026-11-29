@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use sectorscope_core::carve::{self, FileKind, RecoveryOptions};
 use sectorscope_core::device::{self, TargetInfo};
 use sectorscope_core::evidence::{self, EvidenceKind, EvidenceSource};
-use sectorscope_core::fat::{self, EntryState, SalvageOptions};
+use sectorscope_core::fat::{self, EntryState, FatKind, SalvageOptions};
 use sectorscope_core::fs::{self, RepairAuthority};
 use sectorscope_core::hex::{self, FindReport, FindRequest, HexDump, HexRequest, HexRow};
 use sectorscope_core::history;
@@ -19,6 +19,7 @@ use sectorscope_core::partition;
 use sectorscope_core::progress::{self, Stage};
 use sectorscope_core::report;
 use sectorscope_core::safety;
+use sectorscope_core::salvage;
 use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
 use sectorscope_core::smart::{self, HealthAssessment, HealthGrade, SmartInfo};
 use sectorscope_core::triage::{self, CheckFacts, ScanFacts};
@@ -105,7 +106,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Plan and export a FAT12/16/32 filesystem from an image or device
+    /// Plan and export a FAT12/16/32, exFAT or ext2/3/4 filesystem from an image or device
     Salvage {
         target: String,
         /// Destination directory for the exported tree
@@ -144,7 +145,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Map bad/slow media ranges onto named files from a FAT salvage plan
+    /// Map bad/slow media ranges onto named files from a salvage plan
     Impact {
         target: String,
         /// Scan report to take bad and slow ranges from
@@ -1391,15 +1392,21 @@ fn cmd_impact(
             ..Default::default()
         };
         let mut progress = Progress::new(json);
-        let plan = fat::plan(&target, &options, cancel, |snapshot| progress.salvage(snapshot));
+        let plan = salvage::plan(&target, &options, cancel, |snapshot| progress.salvage(snapshot));
         progress.finish();
         match plan {
             Ok(plan) => plan,
-            Err(fat::FatError::NotFat(message)) => bail!(
-                "{message}. Pass --salvage-plan FILE for a saved plan, or image the source and \
-                 use a filesystem-specific tool."
-            ),
-            Err(error) => return Err(anyhow::anyhow!("building the salvage plan failed: {error}")),
+            Err(error) => match error.unsupported() {
+                Some(message) => bail!(
+                    "{message}. Pass --salvage-plan FILE for a saved plan, or image the source and \
+                     use a filesystem-specific tool."
+                ),
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "building the salvage plan failed: {error}"
+                    ))
+                }
+            },
         }
     };
     if plan.target.path != target.path {
@@ -1633,18 +1640,17 @@ fn cmd_salvage(
     };
 
     let mut progress = Progress::new(json);
-    let plan = match fat::plan(&target, &options, cancel, |snapshot| progress.salvage(snapshot)) {
+    let plan = match salvage::plan(&target, &options, cancel, |snapshot| progress.salvage(snapshot)) {
         Ok(plan) => plan,
-        Err(fat::FatError::NotFat(message)) => {
-            progress.finish();
-            bail!(
-                "{message}. Salvage currently handles FAT12/16/32; image the source first, \
-                 then use a filesystem-specific tool for other formats."
-            );
-        }
         Err(error) => {
             progress.finish();
-            return Err(anyhow::anyhow!("salvage planning failed: {error}"));
+            match error.unsupported() {
+                Some(message) => bail!(
+                    "{message}. Salvage currently handles FAT12/16/32, exFAT and ext2/3/4; image \
+                     the source first, then use a filesystem-specific tool for other formats."
+                ),
+                None => return Err(anyhow::anyhow!("salvage planning failed: {error}")),
+            }
         }
     };
     progress.finish();
@@ -1668,12 +1674,17 @@ fn cmd_salvage(
     }
 
     if !json {
-        println!("FAT salvage plan");
+        println!("Salvage plan");
         println!("  Source:      {}", target.path.display());
         println!(
-            "  Filesystem:  {}, {} clusters of {} bytes",
+            "  Filesystem:  {}, {} {} of {} bytes",
             plan.fat.kind.label(),
             plan.fat.cluster_count,
+            if plan.fat.kind == FatKind::Ext4 {
+                "blocks"
+            } else {
+                "clusters"
+            },
             plan.fat.cluster_size
         );
         if let Some(label) = &plan.fat.volume_label {

@@ -20,8 +20,10 @@ sectorscope/
 │   │       ├── history.rs     # JSONL health trend and growth warnings
 │   │       ├── space.rs       # export space preflight and blockers
 │   │       ├── image.rs       # offset-preserving imaging, map, resume, rate limit
-│   │       ├── fat.rs         # FAT12/16/32 parser, salvage plan, verified export
-│   │       ├── impact.rs      # bad/slow media ranges → named FAT files
+│   │       ├── fat.rs         # FAT12/16/32 + exFAT parser, salvage plan, verified export
+│   │       ├── ext4.rs        # ext2/3/4 inode, extent and block-map reader
+│   │       ├── salvage.rs     # boot-region detection + shared plan/export dispatch
+│   │       ├── impact.rs      # bad/slow media ranges → named files
 │   │       ├── partition.rs   # read-only MBR/GPT/extended-chain forensics
 │   │       ├── evidence.rs    # checksummed evidence bundles + README/index
 │   │       ├── carve.rs       # signature survey, extraction, manifests
@@ -128,14 +130,14 @@ repair and verification read the image, not the original. A finished image is
 exactly `source.size_bytes`, so offsets never move. `bad_ranges` is the list of
 places where the bytes are synthetic zeros.
 
-## Data flow: FAT salvage (export first)
+## Data flow: filesystem salvage (export first)
 
 ```
-plan (read-only)                    export (writes destination only)
-  read boot sector + FAT copies        for each exportable entry:
-  walk directory tree, VFAT LFN          create parent under live/deleted/lost+found
-  follow cluster runs                    write .part, fsync, rename
-  classify live/deleted/lost             CRC32, read back if verifying
+salvage::plan (read-only)           export (writes destination only)
+  detect FAT/exFAT/ext4 at boot        for each exportable entry:
+  FAT/exFAT: FAT copies + entry sets     create parent under live/deleted/lost+found
+  ext4: inode table + extent trees       write .part, fsync, rename
+  follow runs, classify entries          CRC32, read back if verifying
   state: ready/partial/overwritten       checkpoint manifest atomically
   space preflight (hard gate)              │
         │                                  ▼
@@ -184,8 +186,8 @@ fat::verify_export ──► VerifyReport (size + CRC32 per file)
 
 `verify_export` reads only the destination. `evidence::collect` reads every
 source read-only, tolerates missing artifacts as warnings, and writes the index
-and README last. The GUI re-verifies from the **FAT salvage** tab and collects
-from the **Forensics** tab.
+and README last. The GUI re-verifies from the **Filesystem salvage** tab and
+collects from the **Forensics** tab.
 
 ## Data flow: recovery
 
