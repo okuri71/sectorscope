@@ -750,8 +750,9 @@ mod tests {
 
     #[test]
     fn parses_sd_cid_identity_and_date() {
-        // manufacturer 0x02, OEM "TM", product "SE08G", serial 0x12345678,
-        // manufacture date 2020-06 (year in bits 19:12, month in 11:8).
+        // Synthetic CID: manufacturer 0x02, OEM "TM", product "SE08G",
+        // serial 0x12345678, manufacture date 2020-06 (year in bits 19:12,
+        // month in 11:8).
         let cid = "02544d534530384780123456780146aa";
         let card = parse_cid(cid).expect("valid CID");
         assert_eq!(card.manufacturer_id, 0x02);

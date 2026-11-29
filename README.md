@@ -15,16 +15,6 @@ It ships two front-ends over one shared library:
 > **Status:** Linux is the implemented platform. Windows and macOS are
 > supported by the architecture and documented as roadmap items; they are not
 > yet buildable end-to-end. See [Platform support](docs/platforms.md).
->
-> **Location note:** the requested `project-root` directory is root-owned on this
-> machine and could not be created without an interactive password. The project
-> lives in `sectorscope`. To move it to `project-root`:
->
-> ```sh
-> sudo mkdir -p project-root
-> sudo mv sectorscope sectorscope
-> sudo chown -R "$USER":"$USER" sectorscope
-> ```
 
 ## What it does
 

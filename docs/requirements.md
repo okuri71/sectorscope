@@ -27,7 +27,7 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 18 | Extra Windows 95 version | Not feasible | Modern Rust requires ≥ Win10-class APIs; fallback documented in `windows95.md` |
 | 19 | Extra macOS Catalina 10.15 version | Roadmap | Needs an older toolchain/`eframe` pin and notarisation; see `catalina.md` |
 | 20 | CLI version for recovery mode | Done | `sectorscope-cli recover … [--extract]` |
-| 21 | Documentation under `project-root`, starting with Linux | Done (location moved) | This `docs/` tree; project at `sectorscope` with a move command in the README |
+| 21 | Documentation under the project tree, starting with Linux | Done | This `docs/` tree; the README covers build and run steps |
 | 22 | Recover media attached to another PC on the same network | Yes, with caveats | Read-only NBD over SSH or a full remote image; see `network-recovery.md` |
 | 23 | Inspect raw bytes as hex and ASCII | Done | `core/hex.rs`; **Hex / ASCII** GUI tab; `sectorscope-cli hex`; ASCII finder for literal text or printable runs, with jump-to-offset |
 | 24 | Distinguish hardware damage from software/filesystem damage | Done | `core/triage.rs`; **Triage** tab; `sectorscope-cli triage`; see `triage.md` |

@@ -359,8 +359,8 @@ run in this offline environment; it exists so the platform-only branches at
 least have to compile and the Linux integration path runs before a release.
 
 A real 8 GB SD card in a Realtek `0bda:0129` USB reader was also checked on
-2026-11-29. The CLI and GUI both reported TM/SE08G, manufactured 2014-09,
-7.75 GB, Class 10, U1, an 8 MiB allocation unit and the USB bridge, with no
+2026-11-29. The CLI and GUI both reported the card identity and manufacture
+date, 7.75 GB, Class 10, U1, an 8 MiB allocation unit and the USB bridge, with no
 SMART through the bridge. That run found an off-by-one CID serial/date decode
 and a decimal-only sysfs serial override; both are fixed and covered by the
 CID test above.

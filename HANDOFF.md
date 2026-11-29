@@ -1,7 +1,6 @@
 # Handoff — SectorScope
 
-Written 2026-11-29. The repo is at `sectorscope` (the
-`project-root` path in the brief is root-owned; do not try to create it).
+Written 2026-11-29. Run every command from the project root.
 
 ## Where the project stands
 
@@ -194,7 +193,8 @@ checks and the GUI are still unverified there. Keep `docs/platforms.md` honest.
 
 An 8 GB SD card in a Realtek `0bda:0129` USB reader was read end to end:
 
-- CID decoded to TM/SE08G, serial `12345678`, manufactured 2014-09.
+- The CID decoded to a manufacturer, OEM/product code, serial and
+  manufacture date (specific values deliberately not recorded here).
 - CSD gave 7.75 GB, 512-byte blocks; SSR gave Class 10, U1 and an 8 MiB AU.
 - No SMART (expected through this bridge); the card graded `AGING` because it
   is 12.2 years old with no wear telemetry.
