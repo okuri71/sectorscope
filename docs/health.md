@@ -95,17 +95,31 @@ sudo sectorscope-cli flash --json
 The **Health** tab also shows the transport, capacity, SD card identity and
 manufacture date, and any wear counters the bridge exposes.
 
-- **SD/MMC:** the kernel exposes the 16-byte CID, which contains the
+- **SD/MMC identity:** the kernel exposes the 16-byte CID, which contains the
   manufacturer, OEM, product name, serial and manufacture date. That date gives
   a real **calendar age**, unlike HDD/SSD SMART. A card about ten years old with
   no wear telemetry is graded `AGING`, not `GOOD`.
-- **USB:** bridge vendor/model/serial and capacity are available; SMART usually
-  is not. The report says so explicitly instead of treating absence as failure.
+- **SD speed and capacity:** the CSD supplies the structure version, read/write
+  block size, write-protect flags and the C_SIZE capacity (SDSC, SDHC/SDXC or
+  SDUC). The 512-bit SD Status register supplies the speed class (Class
+  2/4/6/10), UHS speed grade (U1/U3), video speed class (V6–V90) and
+  allocation-unit size. These appear when the host exposes `csd`/`ssr` in
+  sysfs; a reader that hides them simply shows the identity fields.
+- **eMMC wear:** eMMC 5.0 and later expose `life_time` (two estimates in 10%
+  bands: type A for SLC-area cells, type B for MLC/TLC cells) and
+  `pre_eol_info` (reserved-block consumption). SectorScope reports the band
+  midpoint (for example “about 85% used”) and grades 80%+ as `WARNING`, 90%+
+  or PRE_EOL urgent as `CRITICAL`. `pre_eol_info` warning is `WARNING`.
+- **USB bridge:** vendor/product IDs, manufacturer, product, serial and link
+  speed come from the USB device directory that owns the mass-storage
+  interface. This identifies the **bridge**, which is what usually answers
+  SMART, not the flash controller behind it.
 - **Wear:** `percentage_used`, media errors and bytes written are shown when
   `smartctl` can talk to the controller (some USB SSDs and NVMe bridges).
 - **Limits:** cheap flash can fail with no warning. A surface scan remains the
   meaningful read test, and a separate verified backup remains the only real
-  protection.
+  protection. Missing `life_time` on an eMMC is reported as a limitation, not
+  as a failure.
 
 ## Permissions
 

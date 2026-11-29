@@ -6,8 +6,8 @@ is the honest status, not a marketing claim.
 | Capability | Linux | Windows | macOS |
 | --- | --- | --- | --- |
 | Build the workspace | **Yes** | Core/CLI likely; GUI untested | Core/CLI likely; GUI untested |
-| Device enumeration | **Yes** (`lsblk` + sysfs) | Planned (SetupAPI/`IOCTL_DISK_*`) | Planned (`diskutil`/`IOKit`) |
-| Raw read access | **Yes** (`/dev/sdX`) | Planned (`\\.\PhysicalDriveN`) | Planned (`/dev/rdiskN`) |
+| Device enumeration | **Yes** (`lsblk` + sysfs) | **Scaffolded, untested** (`Win32_DiskDrive` via PowerShell) | **Scaffolded, untested** (`diskutil list` / `info -plist`) |
+| Raw read access | **Yes** (`/dev/sdX`) | **Scaffolded, untested** (`\\.\PhysicalDriveN`) | **Scaffolded, untested** (`/dev/rdiskN`) |
 | SMART | **Yes** (`smartctl`) | Planned (`smartctl`) | Planned (`smartctl`) |
 | Filesystem metadata | **Yes** (ext/NTFS) | Planned | Planned |
 | Read-only check | **Yes** | Planned (`chkdsk /scan` read-only mode) | Planned (`fsck -n`) |
@@ -53,6 +53,14 @@ Two realistic routes, in order of preference:
 The code already gates repair on "block device + root"; the Windows port would
 replace "root" with "elevated administrator token".
 
+**Current scaffold:** `device.rs` runs PowerShell to read `Win32_DiskDrive`
+and maps index/model/serial/size/interface/media type to `TargetInfo`. The
+JSON mapping has an ordinary unit test that runs on Linux; the PowerShell call,
+raw reads and `\\.\PhysicalDriveN` path handling have **not** been compiled or
+executed on Windows here. Partitions, mount state, SMART and check/repair are
+still Linux-only, so treat the Windows entry as a starting point, not a
+supported build.
+
 ### macOS
 
 Read `/dev/rdiskN` (character device, unbuffered) rather than `/dev/diskN`.
@@ -60,6 +68,13 @@ Enumeration via `diskutil list -plist` / `diskutil info -plist`. `fsck` variants
 cover HFS+; APFS has no offline fsck and is intentionally guidance-only.
 `smartctl` works for many internal and USB drives. System Integrity Protection
 and Full Disk Access/TCC must be handled by the installer.
+
+**Current scaffold:** `device.rs` parses physical whole disks from
+`diskutil list`, then `diskutil info -plist` into `TargetInfo` (name, media
+name, total size, block size, removable/ejectable, solid-state and bus
+protocol). The plain-text and plist parsers have unit tests that run on Linux;
+the `diskutil` calls themselves have **not** been compiled or run on macOS
+here. Partitions, mount state and APFS/HFS+ check/repair are still Linux-only.
 
 ### macOS Catalina 10.15 (extra version)
 

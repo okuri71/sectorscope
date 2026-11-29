@@ -152,12 +152,233 @@ pub fn list_targets() -> Result<Vec<TargetInfo>, DeviceError> {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_targets()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_targets()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         Err(DeviceError::Unsupported(
-            "device enumeration is currently implemented on Linux only".to_string(),
+            "device enumeration is not implemented for this platform".to_string(),
         ))
     }
+}
+
+/// Parse `Get-CimInstance Win32_DiskDrive | ConvertTo-Json` output into whole
+/// disks. Kept outside a `cfg` so the mapping is testable on any build host;
+/// the command itself only runs on Windows.
+pub fn parse_windows_drives(json: &[u8]) -> Result<Vec<TargetInfo>, DeviceError> {
+    let value: Value = serde_json::from_slice(json)
+        .map_err(|error| DeviceError::Enumeration(format!("parsing disk-drive JSON: {error}")))?;
+    let items: Vec<&Value> = match &value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![&value],
+        _ => Vec::new(),
+    };
+    let mut targets = Vec::new();
+    for item in items {
+        let Some(index) = json_u64(item.get("Index")) else {
+            continue;
+        };
+        let name = format!("PhysicalDrive{index}");
+        let media = json_string(item.get("MediaType")).unwrap_or_default();
+        targets.push(TargetInfo {
+            path: PathBuf::from(format!(r"\\.\{name}")),
+            name,
+            kind: TargetKind::Disk,
+            size_bytes: json_u64(item.get("Size")).unwrap_or(0),
+            logical_sector_size: 512,
+            physical_sector_size: None,
+            model: json_string(item.get("Model")),
+            vendor: None,
+            serial: json_string(item.get("SerialNumber")),
+            firmware: None,
+            transport: json_string(item.get("InterfaceType")),
+            removable: media.to_lowercase().contains("removable"),
+            rotational: None,
+            read_only: false,
+            filesystem: None,
+            label: None,
+            uuid: None,
+            mountpoints: Vec::new(),
+            parent: None,
+            partition_table: None,
+            partuuid: None,
+            sysfs: None,
+        });
+    }
+    Ok(targets)
+}
+
+/// Physical whole-disk identifiers from `diskutil list` plain text.
+pub fn parse_diskutil_list(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if !line.starts_with("/dev/disk") || !line.contains("physical)") {
+                return None;
+            }
+            line.split_whitespace()
+                .next()?
+                .strip_prefix("/dev/")
+                .filter(|name| name.starts_with("disk"))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Scalar `<key>`/value pairs from an XML plist. This deliberately avoids a
+/// plist dependency: `diskutil info -plist` only uses string, integer and
+/// boolean scalars at the top level.
+fn plist_scalars(xml: &str) -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    let mut rest = xml;
+    while let Some(key_start) = rest.find("<key>") {
+        let after_key = &rest[key_start + "<key>".len()..];
+        let Some(key_end) = after_key.find("</key>") else {
+            break;
+        };
+        let key = after_key[..key_end].to_string();
+        let after = after_key[key_end + "</key>".len()..].trim_start();
+        if let Some(text) = after.strip_prefix("<string>") {
+            if let Some(end) = text.find("</string>") {
+                values.insert(key, text[..end].to_string());
+                rest = &text[end + "</string>".len()..];
+                continue;
+            }
+        } else if let Some(text) = after.strip_prefix("<integer>") {
+            if let Some(end) = text.find("</integer>") {
+                values.insert(key, text[..end].to_string());
+                rest = &text[end + "</integer>".len()..];
+                continue;
+            }
+        } else if after.starts_with("<true/>") {
+            values.insert(key, "true".to_string());
+            rest = &after["<true/>".len()..];
+            continue;
+        } else if after.starts_with("<false/>") {
+            values.insert(key, "false".to_string());
+            rest = &after["<false/>".len()..];
+            continue;
+        }
+        rest = after;
+    }
+    values
+}
+
+/// `disk2s1` is a partition of `disk2`; whole disks end after the digits.
+fn is_partition_identifier(identifier: &str) -> bool {
+    let rest = identifier.trim_start_matches("disk");
+    let digits = rest.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    digits > 0 && rest[digits..].starts_with('s')
+}
+
+/// Parse `diskutil info -plist /dev/diskN` into a whole-disk target. The raw
+/// `/dev/rdiskN` character device is used for un-buffered reads.
+pub fn parse_diskutil_info(xml: &str) -> Option<TargetInfo> {
+    let values = plist_scalars(xml);
+    let identifier = values.get("DeviceIdentifier")?;
+    if !identifier.starts_with("disk") || is_partition_identifier(identifier) {
+        return None;
+    }
+    if values
+        .get("VirtualOrPhysical")
+        .map(|value| value.eq_ignore_ascii_case("Virtual"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let size_bytes = values
+        .get("TotalSize")
+        .or_else(|| values.get("Size"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let block_size = values
+        .get("DeviceBlockSize")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(512);
+    let flag = |name: &str| values.get(name).map(|value| value == "true");
+    Some(TargetInfo {
+        path: PathBuf::from(format!("/dev/r{identifier}")),
+        name: identifier.clone(),
+        kind: TargetKind::Disk,
+        size_bytes,
+        logical_sector_size: block_size,
+        physical_sector_size: None,
+        model: values
+            .get("MediaName")
+            .or_else(|| values.get("DeviceMediaName"))
+            .cloned(),
+        vendor: None,
+        serial: None,
+        firmware: None,
+        transport: values.get("BusProtocol").cloned(),
+        removable: flag("RemovableMedia").unwrap_or(false) || flag("Ejectable").unwrap_or(false),
+        rotational: flag("SolidState").map(|solid| !solid),
+        read_only: flag("MediaReadOnly").unwrap_or(false),
+        filesystem: None,
+        label: None,
+        uuid: None,
+        mountpoints: Vec::new(),
+        parent: None,
+        partition_table: None,
+        partuuid: None,
+        sysfs: None,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_targets() -> Result<Vec<TargetInfo>, DeviceError> {
+    use std::process::Command;
+
+    let script = "Get-CimInstance Win32_DiskDrive | Select-Object Index,Model,SerialNumber,Size,InterfaceType,MediaType,DeviceID | ConvertTo-Json -Compress";
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map_err(|error| DeviceError::Enumeration(format!("running PowerShell: {error}")))?;
+    if !output.status.success() {
+        return Err(DeviceError::Enumeration(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    parse_windows_drives(&output.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_targets() -> Result<Vec<TargetInfo>, DeviceError> {
+    use std::process::Command;
+
+    let listed = Command::new("diskutil")
+        .arg("list")
+        .output()
+        .map_err(|error| DeviceError::Enumeration(format!("running diskutil: {error}")))?;
+    if !listed.status.success() {
+        return Err(DeviceError::Enumeration(
+            String::from_utf8_lossy(&listed.stderr).trim().to_string(),
+        ));
+    }
+
+    let mut targets = Vec::new();
+    for identifier in parse_diskutil_list(&String::from_utf8_lossy(&listed.stdout)) {
+        let device = format!("/dev/{identifier}");
+        let Ok(output) = Command::new("diskutil")
+            .args(["info", "-plist", &device])
+            .output()
+        else {
+            continue;
+        };
+        if output.status.success() {
+            if let Some(target) = parse_diskutil_info(&String::from_utf8_lossy(&output.stdout)) {
+                targets.push(target);
+            }
+        }
+    }
+    Ok(targets)
 }
 
 /// One entry per physical device: whole disks and optical drives.  Partitions
@@ -190,6 +411,23 @@ pub fn physical_targets() -> Result<Vec<TargetInfo>, DeviceError> {
 }
 
 pub fn inspect_target(path: &Path) -> Result<TargetInfo, DeviceError> {
+    #[cfg(target_os = "windows")]
+    {
+        // `\\.\PhysicalDriveN` is not a filesystem path, so `exists()` cannot
+        // see it. Resolve it against the enumeration instead.
+        let text = path.to_string_lossy();
+        if text.starts_with(r"\\.\") {
+            if let Ok(targets) = list_targets() {
+                if let Some(found) = targets
+                    .into_iter()
+                    .find(|target| target.path.eq_ignore_ascii_case(path))
+                {
+                    return Ok(found);
+                }
+            }
+            return Err(DeviceError::NotFound(path.display().to_string()));
+        }
+    }
     if !path.exists() {
         return Err(DeviceError::NotFound(path.display().to_string()));
     }
@@ -214,6 +452,24 @@ pub fn inspect_target(path: &Path) -> Result<TargetInfo, DeviceError> {
             #[cfg(target_os = "linux")]
             {
                 return linux_target_from_sysfs(&canonical);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // diskutil enumerates `/dev/rdiskN`; accept `/dev/diskN` too.
+                let wanted = canonical
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .trim_start_matches('r')
+                    .to_string();
+                if let Ok(targets) = list_targets() {
+                    if let Some(found) = targets
+                        .into_iter()
+                        .find(|target| target.name.trim_start_matches('r') == wanted.as_str())
+                    {
+                        return Ok(found);
+                    }
+                }
             }
         }
     }
@@ -730,5 +986,57 @@ mod tests {
     fn kinds_are_stable() {
         assert_eq!(TargetKind::Disk.label(), "disk");
         assert_eq!(TargetKind::Image.label(), "image file");
+    }
+
+    #[test]
+    fn parses_windows_diskdrive_json() {
+        let json = br#"[
+          {"Index":0,"Model":"Samsung SSD","SerialNumber":"S1","Size":500107862016,"InterfaceType":"SCSI","MediaType":"Fixed hard disk media","DeviceID":"\\\\.\\PHYSICALDRIVE0"},
+          {"Index":1,"Model":"Ultra USB","SerialNumber":"","Size":"16008609792","InterfaceType":"USB","MediaType":"Removable Media","DeviceID":"\\\\.\\PHYSICALDRIVE1"}
+        ]"#;
+        let targets = parse_windows_drives(json).expect("parsed");
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[1].name, "PhysicalDrive1");
+        assert_eq!(targets[1].path, PathBuf::from(r"\\.\PhysicalDrive1"));
+        assert_eq!(targets[1].transport.as_deref(), Some("USB"));
+        assert!(targets[1].removable);
+        assert_eq!(targets[1].size_bytes, 16_008_609_792);
+        assert!(targets[1].serial.is_none());
+    }
+
+    #[test]
+    fn parses_diskutil_list_and_info() {
+        let list = "\
+/dev/disk0 (internal, physical):\n\
+   #:                       TYPE NAME                    SIZE       IDENTIFIER\n\
+   0:      GUID_partition_scheme                        *500.3 GB   disk0\n\
+/dev/disk2 (external, physical):\n\
+   0:     FDisk_partition_scheme                        *15.9 GB    disk2\n\
+/dev/disk4 (disk image):\n";
+        assert_eq!(parse_diskutil_list(list), vec!["disk0", "disk2"]);
+        assert!(!is_partition_identifier("disk2"));
+        assert!(is_partition_identifier("disk2s1"));
+
+        let info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>DeviceIdentifier</key><string>disk2</string>
+  <key>MediaName</key><string>Generic USB SD Reader</string>
+  <key>TotalSize</key><integer>16008609792</integer>
+  <key>DeviceBlockSize</key><integer>512</integer>
+  <key>RemovableMedia</key><true/>
+  <key>Ejectable</key><true/>
+  <key>SolidState</key><false/>
+  <key>BusProtocol</key><string>USB</string>
+  <key>VirtualOrPhysical</key><string>Physical</string>
+  <key>WholeMedia</key><true/>
+</dict></plist>"#;
+        let target = parse_diskutil_info(info).expect("target");
+        assert_eq!(target.name, "disk2");
+        assert_eq!(target.path, PathBuf::from("/dev/rdisk2"));
+        assert_eq!(target.model.as_deref(), Some("Generic USB SD Reader"));
+        assert_eq!(target.transport.as_deref(), Some("USB"));
+        assert_eq!(target.logical_sector_size, 512);
+        assert_eq!(target.rotational, Some(true));
+        assert!(target.removable);
     }
 }

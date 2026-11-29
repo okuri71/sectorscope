@@ -15,16 +15,20 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 | M5 verify UI + contact sheet + evidence bundle | Done |
 | M6 exFAT, ext4, ext4 orphan preview, NTFS preview/export | Done |
 | M7 in-place re-link + undo | Done — FAT12/16/32, exFAT, CLI and GUI card |
-| M8 flash health / HFS+ / Windows / macOS | **Partial — USB/SD flash health and HFS+ preview done; platform backends and flash refinement remain** |
+| M8 flash health / HFS+ / Windows / macOS | Done on Linux — USB/SD/eMMC health, HFS+ preview, Windows/macOS enumeration scaffolds (untested on those OSes) |
 
 Latest commit:
 
-- `M8: HFS+ catalog preview and export` (tag `m8a`): the read-only HFS+ reader
-  in `core/hfs.rs`, dispatcher wiring, synthetic tests and docs.
+- `c8f29aa` M8: refine flash telemetry and add platform scaffolds (tag
+  `m8b`): SD
+  CSD/SSR parsing (capacity, speed class, UHS, AU size), eMMC
+  `life_time`/`pre_eol_info` grading, USB bridge VID/PID/speed, and
+  Windows/macOS enumeration with parsers that run on Linux. **104 core tests
+  pass.**
 
-Earlier: `370d8f5` M7 re-link (tag `m7`; `m7a` is the earlier FAT-only slice),
-`017ee67` M6 NTFS (tag `m6b`), `b5260d9` ext4 orphan preview, `6a9961c`
-exFAT + ext4, `42759ef` M7 FAT. **97 core tests pass.**
+Earlier: `0757f21` M8 HFS+ preview (tag `m8a`), `370d8f5` M7 re-link (tag
+`m7`; `m7a` is the earlier FAT-only slice), `017ee67` M6 NTFS (tag `m6b`),
+`b5260d9` ext4 orphan preview, `6a9961c` exFAT + ext4, `42759ef` M7 FAT.
 
 ## Read these first
 
@@ -44,7 +48,7 @@ exFAT + ext4, `42759ef` M7 FAT. **97 core tests pass.**
 
 ```sh
 cd sectorscope
-cargo test -p sectorscope-core          # 97 passed
+cargo test -p sectorscope-core          # 104 passed
 cargo check --workspace                 # GUI included
 cargo build -p sectorscope-cli
 ./target/debug/sectorscope-cli selftest
@@ -105,14 +109,53 @@ because writing a real exFAT volume needs mounting.
 - Exports data forks through the shared pipeline; resource forks are reported,
   not exported. HFS+ is never written to, and the journal is not replayed.
 
-## Remaining M8 work
+## What the flash refinement does
 
-1. **Platform backends.** Windows/macOS device enumeration and raw-read paths
-   are still Linux-only. Keep Linux-first documentation; do not claim builds
-   that cannot be tested here. See `docs/platforms.md`.
-2. **Flash health refinement.** SD CSD speed/class fields, eMMC `life_time`
-   estimates when sysfs exposes them, and better USB-bridge identification.
-   The current module deliberately reports missing telemetry as a limitation.
+- **SD:** decodes CSD structure 1.0/2.0/3.0 (capacity, read/write block size,
+  write-protect flags) and the SD Status register (Class 2/4/6/10, U1/U3,
+  V6–V90, AU size, discard support) when `/sys/.../csd` and `ssr` exist.
+- **eMMC:** reads `name`, `date`, `manfid`, `serial`, `fwrev`, `life_time` and
+  `pre_eol_info`. Lifetime codes are 10% bands (0x01 = 0–10%, 0x0A = 90–100%,
+  0x0B = exceeded); it reports the band midpoint. 80%+ is `WARNING`, 90%+ or
+  PRE_EOL urgent is `CRITICAL`. A low-wear eMMC with no SMART is `GOOD` with a
+  note rather than `UNKNOWN`.
+- **USB:** walks the canonical sysfs path up to the USB device directory and
+  reports `idVendor`/`idProduct`, manufacturer, product, serial and link speed.
+- **Missing telemetry** is a note, never a failure.
+
+## Platform scaffolds
+
+`device.rs` now has real entry points for Windows and macOS:
+
+- Windows: `list_targets()` runs PowerShell `Get-CimInstance Win32_DiskDrive`;
+  `parse_windows_drives` maps the JSON to `TargetInfo`, and
+  `inspect_target` resolves `\\.\PhysicalDriveN` through enumeration.
+- macOS: `list_targets()` runs `diskutil list` then `diskutil info -plist` per
+  physical whole disk; `parse_diskutil_list`/`parse_diskutil_info` are the
+  seams, and `/dev/rdiskN` is the read path.
+
+Both parsers have unit tests that run on Linux. **No Windows or macOS build or
+run has been performed here**; partitions, mounts, SMART, check/repair and the
+GUI are still Linux-only. Keep `docs/platforms.md` honest.
+
+## Remaining M8 validation
+
+1. **Real flash hardware.** No USB/SD/eMMC device was available, so CID/CSD,
+   SSR, `life_time` and bridge IDs are synthetic-image/sysfs-fixture tested
+   only. Validate on a real card and eMMC before calling the fields confirmed.
+2. **Windows/macOS.** Compile and exercise the scaffolds on those hosts, then
+   add partitions, mount state and check/repair per platform.
+
+## Important register layouts (for the next session)
+
+- CSD is 128 bits, MSB first, exposed as 32 hex chars: structure 127:126,
+  READ_BL_LEN 83:80, C_SIZE 69:48 (v2) or 75:48 (v3, 28 bits), C_SIZE_MULT
+  49:47 (v1), permanent/temporary write protect 13/12, WRITE_BL_LEN 25:22.
+- SSR is 512 bits, exposed as 128 hex chars, MSB first: SPEED_CLASS byte 8,
+  AU_SIZE high nibble of byte 10, UHS_SPEED_GRADE high nibble of byte 14,
+  VIDEO_SPEED_CLASS byte 15, DISCARD_SUPPORT bit 313 (byte 24, mask 0x02).
+- eMMC sysfs: `life_time` is `"0xAA 0xBB"` (type A, type B), `pre_eol_info`
+  is 1 normal / 2 warning / 3 urgent, `date` is `MM/YYYY`.
 
 ## Hard rules and environment constraints
 
@@ -139,9 +182,10 @@ because writing a real exFAT volume needs mounting.
 
 ## Definition of done for the next session
 
-- `cargo test -p sectorscope-core` green (currently 97).
+- `cargo test -p sectorscope-core` green (currently 104).
 - `cargo check --workspace` green.
 - HFS+ preview, export and verify demonstrated on the synthetic image.
+- Flash CSD/SSR/eMMC/USB parsing covered by tests; platform parsers covered.
 - Docs and this file updated; commit and tag only when the slice is complete.
-- Remaining M8 acceptance: Windows/macOS backends (cannot be built or tested
-  in this environment) and the flash CSD/eMMC refinements.
+- Remaining acceptance needs hardware/hosts this environment does not have:
+  a real SD card or eMMC device and a Windows/macOS build machine.

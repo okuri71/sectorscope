@@ -835,11 +835,13 @@ fn cmd_flash(target_path: Option<&str>, json: bool) -> Result<i32> {
                 .sd
                 .as_ref()
                 .map(|card| card.product.clone())
+                .or_else(|| report.mmc.as_ref().and_then(|mmc| mmc.name.clone()))
                 .unwrap_or_else(|| "-".to_string());
             let age = report
                 .sd
                 .as_ref()
                 .and_then(|card| card.age_years)
+                .or_else(|| report.mmc.as_ref().and_then(|mmc| mmc.age_years))
                 .map(|years| format!("{years:.1}y"))
                 .unwrap_or_else(|| "-".to_string());
             println!(
@@ -870,6 +872,53 @@ fn cmd_flash(target_path: Option<&str>, json: bool) -> Result<i32> {
                 if let Some(date) = &card.manufacture_date {
                     println!("  Manufactured: {date}");
                 }
+                if let Some(capacity) = card.capacity_bytes {
+                    println!("  CSD capacity: {}", util::human_bytes(capacity));
+                }
+                if card.write_protected == Some(true) {
+                    println!("  Write lock:   reported by the card's CSD");
+                }
+                if let Some(status) = &card.status {
+                    if let Some(class) = &status.speed_class {
+                        println!("  Speed class:  {class}");
+                    }
+                    if let Some(grade) = &status.uhs_speed_grade {
+                        println!("  UHS grade:    {grade}");
+                    }
+                    if let Some(video) = &status.video_speed_class {
+                        println!("  Video class:  {video}");
+                    }
+                    if let Some(unit) = status.allocation_unit_bytes {
+                        println!("  Alloc unit:   {}", util::human_bytes(unit));
+                    }
+                }
+            }
+            if let Some(mmc) = &report.mmc {
+                if let Some(name) = &mmc.name {
+                    println!("  eMMC:         {name}");
+                }
+                if let Some(date) = &mmc.manufacture_date {
+                    println!("  Manufactured: {date}");
+                }
+                if let Some(percent) = mmc.life_used_percent {
+                    println!("  Life used:    about {percent}%");
+                }
+                if let Some(eol) = &mmc.pre_eol {
+                    println!("  Pre-EOL:      {eol}");
+                }
+            }
+            if let Some(bridge) = &report.usb {
+                let speed = bridge
+                    .speed_mbps
+                    .map(|speed| format!(" at up to {speed} Mb/s"))
+                    .unwrap_or_default();
+                println!(
+                    "  USB bridge:   {}:{} {} ({}{speed})",
+                    bridge.vid,
+                    bridge.pid,
+                    bridge.product.as_deref().unwrap_or("unknown device"),
+                    bridge.manufacturer.as_deref().unwrap_or("unknown vendor"),
+                );
             }
             if let Some(model) = &report.target.model {
                 println!("  Model:        {model}");

@@ -22,8 +22,8 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 13 | Check possible recovery by filetype | Done | `carve::survey` per-type table; JPEG/PNG/PDF/ZIP/GIF |
 | 14 | Written in Rust | Done | Workspace is 100% Rust; external fsck/SMART tools are invoked as subprocesses |
 | 15 | Linux | Done | First-class target |
-| 16 | Windows | Roadmap | Core compiles for Windows in principle; device enumeration is Linux-only today. See `platforms.md` |
-| 17 | Apple macOS | Roadmap | Same; APFS is read-only guidance only |
+| 16 | Windows | Partial (scaffold) | `device.rs` maps `Win32_DiskDrive` JSON to `TargetInfo`; parsing is unit-tested, the PowerShell call and raw reads are untested. No partitions, check or repair yet. See `platforms.md` |
+| 17 | Apple macOS | Partial (scaffold) | `device.rs` parses `diskutil list` and `diskutil info -plist`; parsers are unit-tested, the commands are untested. Whole disks only; APFS is read-only guidance only. See `platforms.md` |
 | 18 | Extra Windows 95 version | Not feasible | Modern Rust requires ≥ Win10-class APIs; fallback documented in `windows95.md` |
 | 19 | Extra macOS Catalina 10.15 version | Roadmap | Needs an older toolchain/`eframe` pin and notarisation; see `catalina.md` |
 | 20 | CLI version for recovery mode | Done | `sectorscope-cli recover … [--extract]` |
@@ -49,7 +49,7 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 40 | ext2/3/4 directory salvage | Done (live + orphan preview) | `core/ext4.rs` reads the superblock, group descriptors and inode table, converts extent trees and legacy block maps to block runs, preserves sparse holes and unwritten extents, and previews unlinked inodes with block-bitmap states; `core/salvage.rs` detects the format; same export/verify/impact pipeline |
 | 41 | NTFS preview and export | Done (preview) | `core/ntfs.rs` parses the boot sector, MFT fixups, `$DATA` runlists and `$INDEX_ROOT`/`$INDEX_ALLOCATION` directories; deleted records are previewed from the MFT with `$Bitmap`-based states; resident and encrypted streams are reported, not guessed |
 | 42 | Re-link in place (FAT/exFAT) + undo | Done | `core/relink.rs`: dry-run plan from the verified manifest, undo journal of every touched sector, root entry + FAT chain (FAT) or entry set + allocation bitmap/FAT links (exFAT), behind unmounted/root/backup/exact-`REPAIR` gates; `sectorscope-cli relink`/`undo`; GUI **Re-link in place** card; see `relink.md` |
-| 43 | Flash-media health (USB/SD wear and age) | Done (best effort) | `core/flash.rs` reads SD CID identity/manufacture date, USB bridge strings, capacity and SMART wear counters when available; CLI `flash`; GUI **Health** tab; missing SMART is reported as a bridge limitation |
+| 43 | Flash-media health (USB/SD wear and age) | Done (best effort) | `core/flash.rs` reads SD CID identity/manufacture date, SD CSD capacity/speed class, eMMC `life_time`/`pre_eol_info`, USB bridge vendor/product/link speed, capacity and SMART wear counters when available; CLI `flash`; GUI **Health** tab; missing telemetry is reported as a limitation |
 | 44 | HFS+ preview and export | Done (preview) | `core/hfs.rs` parses the volume header, catalog B-tree (UTF-16 names, folder paths), extent overflow B-tree and allocation bitmap; live files export through the shared pipeline, stale-node deleted records preview with bitmap-based states; data forks only, never written |
 
 ## Notes on the honest gaps

@@ -9,12 +9,12 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (97 tests, all passing):
+Current coverage (104 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
 | Formatting | decimal/IEC sizes, duration, shell escaping |
-| Device | target kind labels |
+| Device | target kind labels, `Win32_DiskDrive` JSON mapping, `diskutil list`/`info -plist` parsing (Linux-run, platform commands untested) |
 | SMART | attribute raw-string parsing, failed SMART → critical, pending sectors → critical |
 | Filesystem | read-only vs repair plans, exact-confirmation enforcement, missing target safety |
 | Safety | confirmation string must match exactly |
@@ -31,7 +31,7 @@ Current coverage (97 tests, all passing):
 | NTFS salvage | boot geometry and record-size calculation, fixup validation, runlist decoding with sparse holes and signed deltas, directory index walk, deleted-record preview with `$Bitmap` states, export + verify |
 | HFS+ salvage | volume-header geometry and timestamps, non-HFS rejection, catalog key/UTF-16 paths, catalog fork continued through the extent overflow B-tree, deleted stale-node preview with allocation-bitmap states, export + verify |
 | Re-link | FAT: dry run writes nothing, apply re-links a deleted entry, read-back verification, exact backup/confirmation gates, undo restores the image byte-for-byte, an unverified export is refused. exFAT: entry-set checksum, allocation bitmap reuse, full UTF-16 name, apply + byte-exact undo |
-| Flash | SD CID identity/manufacture-date parsing, image targets report no flash telemetry |
+| Flash | SD CID identity/manufacture-date parsing, CSD capacity/block size, SSR speed class/UHS grade/AU size, eMMC lifetime bands and PRE_EOL grading, USB bridge VID/PID discovery, image targets report no flash telemetry |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
@@ -321,8 +321,22 @@ sectorscope-cli flash --json
 
 On a machine with an SD card, confirm the OEM/product/serial and manufacture
 date match the label, and that a missing `smartctl` path is reported as a
-bridge limitation rather than `CRITICAL`. The GUI **Health** tab shows the same
-fields per flash device.
+bridge limitation rather than `CRITICAL`. When the host exposes them, also
+confirm the CSD capacity and the SSR speed class match the label. On a machine
+with eMMC, compare `life_time`/`pre_eol_info` with
+`cat /sys/bus/mmc/devices/mmc0:*/life_time` and `.../pre_eol_info`; the report
+shows the band midpoint and grades 80%+ wear as `WARNING`. The GUI **Health**
+tab shows the same fields per flash device, plus the USB bridge ID.
+
+The parsers are covered without hardware by
+`flash::tests::parses_sd_csd_capacity_and_write_protect`,
+`parses_sd_status_speed_class_and_allocation_unit`,
+`parses_emmc_lifetime_bands_and_pre_eol`,
+`emmc_urgent_eol_raises_unknown_grade` and
+`identifies_usb_bridge_vid_and_pid`. The Windows/macOS enumeration parsers are
+covered by `device::tests::parses_windows_diskdrive_json` and
+`parses_diskutil_list_and_info`; no Windows/macOS host was available, so the
+platform commands themselves remain unverified.
 
 ## 12. Manual GUI check (X11)
 

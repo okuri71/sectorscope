@@ -3222,6 +3222,47 @@ impl SectorScopeApp {
                                         if let Some(age) = card.age_years {
                                             kv(ui, "Card age", format!("{age:.1} years"));
                                         }
+                                        if let Some(status) = &card.status {
+                                            if let Some(class) = &status.speed_class {
+                                                kv(ui, "Speed class", class.clone());
+                                            }
+                                            if let Some(grade) = &status.uhs_speed_grade {
+                                                kv(ui, "UHS grade", grade.clone());
+                                            }
+                                        }
+                                        if let Some(capacity) = card.capacity_bytes {
+                                            kv(
+                                                ui,
+                                                "CSD capacity",
+                                                util::human_bytes(capacity),
+                                            );
+                                        }
+                                    }
+                                    if let Some(mmc) = &item.flash.mmc {
+                                        if let Some(name) = &mmc.name {
+                                            kv(ui, "eMMC", name.clone());
+                                        }
+                                        if let Some(date) = &mmc.manufacture_date {
+                                            kv(ui, "Manufactured", date.clone());
+                                        }
+                                        if let Some(percent) = mmc.life_used_percent {
+                                            kv(ui, "Life used", format!("about {percent}%"));
+                                        }
+                                        if let Some(eol) = &mmc.pre_eol {
+                                            kv(ui, "Pre-EOL", eol.clone());
+                                        }
+                                    }
+                                    if let Some(bridge) = &item.flash.usb {
+                                        kv(
+                                            ui,
+                                            "USB bridge",
+                                            format!(
+                                                "{}:{} {}",
+                                                bridge.vid,
+                                                bridge.pid,
+                                                bridge.product.as_deref().unwrap_or("unknown")
+                                            ),
+                                        );
                                     }
                                     if let Some(used) = item.smart.nvme_percentage_used {
                                         kv(ui, "Endurance used", format!("{used}%"));
