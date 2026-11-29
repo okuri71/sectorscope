@@ -19,8 +19,8 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- M8: platform partitions/mounts, flash-telemetry docs and real-card fixes
-  (tag `m8c`): Windows `Get-Partition`/`Get-Volume` and macOS partition/mount
+- `42fcfdd` M8: platform partitions/mounts, flash-telemetry docs and
+  real-card fixes (tag `m8c`): Windows `Get-Partition`/`Get-Volume` and macOS partition/mount
   enumeration, MMC media labelled `flash`, a dedicated
   `docs/flash-telemetry.md`, and an off-by-one SD CID serial/date decode found
   on a real card. **108 core tests pass.**
