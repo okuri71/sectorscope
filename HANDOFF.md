@@ -19,7 +19,7 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- M8: repair-gate test, Linux CI and blocker context (tag `m8h`): a second
+- `4273c0f` M8: repair-gate test, Linux CI and blocker context (tag `m8h`): a second
   FAT12 integration test proves repair is refused without the backup
   acknowledgement and with a wrong confirmation, CI runs the full suite on
   Ubuntu, and each blocker shows the detected filesystem/mountpoint.
