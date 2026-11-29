@@ -19,7 +19,7 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- M8: Windows elevation probe, GUI check-plan tests and platform-check docs
+- `a30f5a2` M8: Windows elevation probe, GUI check-plan tests and platform-check docs
   (tag `m8e`): a cached PowerShell administrator probe behind `is_root`,
   headless tests for mounted/unmounted `chkdsk`/`fsck_hfs` button gates, and
   `docs/platform-checks.md` covering every platform plan and gate.
