@@ -121,6 +121,9 @@ manufacture date, and any wear counters the bridge exposes.
   protection. Missing `life_time` on an eMMC is reported as a limitation, not
   as a failure.
 
+The exact register bits, capacity formulas, speed-class codes and eMMC
+lifetime bands are in [flash-telemetry.md](flash-telemetry.md).
+
 ## Permissions
 
 On Linux, `smartctl` needs raw device access, so SMART is normally available

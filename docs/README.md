@@ -11,6 +11,7 @@ supported path and the honest gaps.
 | [Requirements map](requirements.md) | Every request from the original brief and where it is implemented. |
 | [Architecture](architecture.md) | Crates, data flow, threads and report formats. |
 | [Health and age](health.md) | Drive states, grading, metrics, removable media, permissions. |
+| [Flash telemetry](flash-telemetry.md) | SD CID/CSD/SD Status and eMMC lifetime fields, bit by bit, plus USB bridge identity. |
 | [Triage](triage.md) | Separating media, transport and filesystem damage; trend history. |
 | [Image first](image.md) | Copy a failing drive once, with a crash-safe map and space preflight. |
 | [Filesystem salvage](fat-salvage.md) | Export-first directory recovery for FAT12/16/32, exFAT, ext2/3/4 and NTFS with verification and resume. |

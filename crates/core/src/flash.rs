@@ -402,7 +402,7 @@ fn read_sd_card(device_dir: &Path) -> Option<SdCardInfo> {
         }
     }
     if let Some(serial) = read_attr(device_dir, "serial") {
-        if let Ok(value) = serial.trim_start_matches("0x").parse::<u32>() {
+        if let Some(value) = parse_hex_u32(&serial) {
             card.serial = value;
         }
     }
@@ -498,10 +498,10 @@ pub fn parse_cid(hex: &str) -> Option<SdCardInfo> {
     let manufacturer_id = bytes[0];
     let oem_id = String::from_utf8_lossy(&bytes[1..3]).trim().to_string();
     let product = String::from_utf8_lossy(&bytes[3..8]).trim().to_string();
-    let serial = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let date = u16::from_be_bytes([bytes[12], bytes[13]]);
-    let month = (date >> 8) & 0x0F;
-    let year = 2000 + (date & 0xFF) as u32;
+    // PSN is bits 55:24 and MDT bits 19:8: year in 19:12, month in 11:8.
+    let serial = u32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+    let month = bytes[14] & 0x0F;
+    let year = 2000 + ((((bytes[13] & 0x0F) as u32) << 4) | (bytes[14] >> 4) as u32);
     let (manufacture_year, manufacture_month) = if (1..=12).contains(&month) {
         (Some(year), Some(month as u32))
     } else {
@@ -750,14 +750,14 @@ mod tests {
 
     #[test]
     fn parses_sd_cid_identity_and_date() {
-        // manufacturer 0x03, OEM "SD", product "SL08G", serial 0x8012a3b3,
-        // manufacture date 2020-06.
-        let cid = "035344534c3038478012a3b30614aa55";
+        // manufacturer 0x02, OEM "TM", product "SE08G", serial 0x12345678,
+        // manufacture date 2020-06 (year in bits 19:12, month in 11:8).
+        let cid = "02544d534530384780123456780146aa";
         let card = parse_cid(cid).expect("valid CID");
-        assert_eq!(card.manufacturer_id, 0x03);
-        assert_eq!(card.oem_id, "SD");
-        assert_eq!(card.product, "SL08G");
-        assert_eq!(card.serial, 0x8012_a3b3);
+        assert_eq!(card.manufacturer_id, 0x02);
+        assert_eq!(card.oem_id, "TM");
+        assert_eq!(card.product, "SE08G");
+        assert_eq!(card.serial, 0x1234_5678);
         assert_eq!(card.manufacture_year, Some(2020));
         assert_eq!(card.manufacture_month, Some(6));
         assert!(card.age_years.is_none());

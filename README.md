@@ -137,6 +137,7 @@ Start at [docs/README.md](docs/README.md):
 - [Filesystem salvage: export first](docs/fat-salvage.md)
 - [In-place re-link and undo](docs/relink.md)
 - [Health, age and flash media](docs/health.md)
+- [Flash telemetry: SD/eMMC registers and USB bridges](docs/flash-telemetry.md)
 - [Forensics: partitions and file impact](docs/forensics.md)
 - [Verification, evidence and contact sheets](docs/evidence.md)
 - [Platform support matrix](docs/platforms.md)

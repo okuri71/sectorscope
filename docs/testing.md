@@ -9,12 +9,12 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (104 tests, all passing):
+Current coverage (108 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
 | Formatting | decimal/IEC sizes, duration, shell escaping |
-| Device | target kind labels, `Win32_DiskDrive` JSON mapping, `diskutil list`/`info -plist` parsing (Linux-run, platform commands untested) |
+| Device | target kind labels, MMC → flash media type, `Win32_DiskDrive` and `Get-Partition` JSON mapping with parent inheritance, `diskutil list`/`info -plist` whole-disk and partition parsing, mount fallback (Linux-run; platform commands untested) |
 | SMART | attribute raw-string parsing, failed SMART → critical, pending sectors → critical |
 | Filesystem | read-only vs repair plans, exact-confirmation enforcement, missing target safety |
 | Safety | confirmation string must match exactly |
@@ -334,9 +334,19 @@ The parsers are covered without hardware by
 `parses_emmc_lifetime_bands_and_pre_eol`,
 `emmc_urgent_eol_raises_unknown_grade` and
 `identifies_usb_bridge_vid_and_pid`. The Windows/macOS enumeration parsers are
-covered by `device::tests::parses_windows_diskdrive_json` and
-`parses_diskutil_list_and_info`; no Windows/macOS host was available, so the
-platform commands themselves remain unverified.
+covered by `device::tests::parses_windows_diskdrive_json`,
+`parses_windows_partition_json_and_skips_letterless_entries`,
+`partitions_inherit_parent_disk_identity`,
+`parses_diskutil_list_and_info` and
+`platform_mount_fallback_treats_attached_volumes_as_busy`; no Windows/macOS
+host was available, so the platform commands themselves remain unverified.
+
+A real 8 GB SD card in a Realtek `0bda:0129` USB reader was also checked on
+2026-11-29. The CLI and GUI both reported TM/SE08G, manufactured 2014-09,
+7.75 GB, Class 10, U1, an 8 MiB allocation unit and the USB bridge, with no
+SMART through the bridge. That run found an off-by-one CID serial/date decode
+and a decimal-only sysfs serial override; both are fixed and covered by the
+CID test above.
 
 ## 12. Manual GUI check (X11)
 

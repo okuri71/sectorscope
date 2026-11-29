@@ -87,6 +87,16 @@ impl TargetInfo {
     }
 
     pub fn media_type(&self) -> &'static str {
+        // SD/eMMC hosts report rotational=0 and often removable=0; without
+        // this check they look like SSDs in the target list.
+        if let Some(transport) = self.transport.as_deref() {
+            if matches!(
+                transport.to_ascii_lowercase().as_str(),
+                "mmc" | "sd" | "sdio" | "emmc"
+            ) {
+                return "flash";
+            }
+        }
         match (self.rotational, self.removable) {
             (Some(true), true) => "rotational removable",
             (Some(true), false) => "HDD",
@@ -214,6 +224,64 @@ pub fn parse_windows_drives(json: &[u8]) -> Result<Vec<TargetInfo>, DeviceError>
     Ok(targets)
 }
 
+/// Parse `Get-Partition`/`Get-Volume` JSON into lettered partitions. A
+/// partition without a drive letter has no generically openable Windows path
+/// yet, so it is left out of the scaffold rather than given a wrong path.
+pub fn parse_windows_partitions(json: &[u8]) -> Result<Vec<TargetInfo>, DeviceError> {
+    let value: Value = serde_json::from_slice(json)
+        .map_err(|error| DeviceError::Enumeration(format!("parsing partition JSON: {error}")))?;
+    let items: Vec<&Value> = match &value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![&value],
+        _ => Vec::new(),
+    };
+    let mut targets = Vec::new();
+    for item in items {
+        let Some(disk) = json_u64(item.get("DiskNumber")) else {
+            continue;
+        };
+        let Some(letter) = json_string(item.get("DriveLetter")) else {
+            continue;
+        };
+        let letter = letter.trim_end_matches(':').to_string();
+        targets.push(TargetInfo {
+            path: PathBuf::from(format!(r"\\.\{letter}:")),
+            name: format!("{letter}:"),
+            kind: TargetKind::Partition,
+            size_bytes: json_u64(item.get("Size")).unwrap_or(0),
+            logical_sector_size: 512,
+            physical_sector_size: None,
+            model: None,
+            vendor: None,
+            serial: None,
+            firmware: None,
+            transport: None,
+            removable: false,
+            rotational: None,
+            read_only: false,
+            filesystem: json_string(item.get("FileSystem")),
+            label: json_string(item.get("Label")),
+            uuid: None,
+            mountpoints: vec![format!("{letter}:\\")],
+            parent: Some(format!("PhysicalDrive{disk}")),
+            partition_table: None,
+            partuuid: None,
+            sysfs: None,
+        });
+    }
+    Ok(targets)
+}
+
+/// Partition identifiers (`disk2s1`) from `diskutil list` plain text.
+pub fn parse_diskutil_partitions(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let identifier = line.split_whitespace().last()?;
+            is_partition_identifier(identifier).then(|| identifier.to_string())
+        })
+        .collect()
+}
+
 /// Physical whole-disk identifiers from `diskutil list` plain text.
 pub fn parse_diskutil_list(text: &str) -> Vec<String> {
     text.lines()
@@ -277,12 +345,24 @@ fn is_partition_identifier(identifier: &str) -> bool {
     digits > 0 && rest[digits..].starts_with('s')
 }
 
-/// Parse `diskutil info -plist /dev/diskN` into a whole-disk target. The raw
-/// `/dev/rdiskN` character device is used for un-buffered reads.
+/// `disk2s3` -> `disk2`; `disk2` stays `disk2`.
+fn whole_disk_identifier(identifier: &str) -> Option<&str> {
+    let rest = identifier.strip_prefix("disk")?;
+    let digits = rest.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    Some(&identifier[.."disk".len() + digits])
+}
+
+/// Parse `diskutil info -plist` for a whole disk or a partition. Mount state,
+/// volume name and filesystem come from the same plist when present.
 pub fn parse_diskutil_info(xml: &str) -> Option<TargetInfo> {
     let values = plist_scalars(xml);
     let identifier = values.get("DeviceIdentifier")?;
-    if !identifier.starts_with("disk") || is_partition_identifier(identifier) {
+    if !identifier.starts_with("disk")
+        || whole_disk_identifier(identifier).is_none()
+    {
         return None;
     }
     if values
@@ -292,6 +372,7 @@ pub fn parse_diskutil_info(xml: &str) -> Option<TargetInfo> {
     {
         return None;
     }
+    let is_partition = is_partition_identifier(identifier);
     let size_bytes = values
         .get("TotalSize")
         .or_else(|| values.get("Size"))
@@ -303,10 +384,20 @@ pub fn parse_diskutil_info(xml: &str) -> Option<TargetInfo> {
         .filter(|value| *value > 0)
         .unwrap_or(512);
     let flag = |name: &str| values.get(name).map(|value| value == "true");
+    let mountpoints: Vec<String> = values
+        .get("MountPoint")
+        .filter(|path| !path.is_empty() && path.as_str() != "Not mounted")
+        .cloned()
+        .into_iter()
+        .collect();
     Some(TargetInfo {
         path: PathBuf::from(format!("/dev/r{identifier}")),
         name: identifier.clone(),
-        kind: TargetKind::Disk,
+        kind: if is_partition {
+            TargetKind::Partition
+        } else {
+            TargetKind::Disk
+        },
         size_bytes,
         logical_sector_size: block_size,
         physical_sector_size: None,
@@ -320,20 +411,73 @@ pub fn parse_diskutil_info(xml: &str) -> Option<TargetInfo> {
         transport: values.get("BusProtocol").cloned(),
         removable: flag("RemovableMedia").unwrap_or(false) || flag("Ejectable").unwrap_or(false),
         rotational: flag("SolidState").map(|solid| !solid),
-        read_only: flag("MediaReadOnly").unwrap_or(false),
-        filesystem: None,
-        label: None,
-        uuid: None,
-        mountpoints: Vec::new(),
-        parent: None,
+        read_only: flag("MediaReadOnly").unwrap_or(false)
+            || flag("VolumeReadOnly").unwrap_or(false),
+        filesystem: values
+            .get("FilesystemType")
+            .or_else(|| values.get("FilesystemUserVisibleName"))
+            .cloned(),
+        label: values.get("VolumeName").cloned(),
+        uuid: values.get("VolumeUUID").cloned(),
+        mountpoints,
+        parent: values.get("ParentWholeDisk").cloned().or_else(|| {
+            is_partition.then(|| whole_disk_identifier(identifier).map(str::to_string))?
+        }),
         partition_table: None,
         partuuid: None,
         sysfs: None,
     })
 }
 
+/// Copy whole-disk identity down to its partitions, matching the Linux path.
+/// Only the Windows/macOS enumeration calls it; the tests call it on Linux.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn with_inherited_disks(
+    mut disks: Vec<TargetInfo>,
+    mut partitions: Vec<TargetInfo>,
+) -> Vec<TargetInfo> {
+    for partition in &mut partitions {
+        let Some(parent) = partition
+            .parent
+            .as_deref()
+            .and_then(|name| disks.iter().find(|disk| disk.name == name))
+        else {
+            continue;
+        };
+        if partition.model.is_none() {
+            partition.model = parent.model.clone();
+        }
+        if partition.vendor.is_none() {
+            partition.vendor = parent.vendor.clone();
+        }
+        if partition.serial.is_none() {
+            partition.serial = parent.serial.clone();
+        }
+        if partition.firmware.is_none() {
+            partition.firmware = parent.firmware.clone();
+        }
+        if partition.transport.is_none() {
+            partition.transport = parent.transport.clone();
+        }
+        if partition.rotational.is_none() {
+            partition.rotational = parent.rotational;
+        }
+        partition.removable = parent.removable;
+    }
+    disks.extend(partitions);
+    disks
+}
+
 #[cfg(target_os = "windows")]
 fn windows_targets() -> Result<Vec<TargetInfo>, DeviceError> {
+    Ok(with_inherited_disks(
+        windows_disks()?,
+        windows_partitions()?,
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_disks() -> Result<Vec<TargetInfo>, DeviceError> {
     use std::process::Command;
 
     let script = "Get-CimInstance Win32_DiskDrive | Select-Object Index,Model,SerialNumber,Size,InterfaceType,MediaType,DeviceID | ConvertTo-Json -Compress";
@@ -347,6 +491,23 @@ fn windows_targets() -> Result<Vec<TargetInfo>, DeviceError> {
         ));
     }
     parse_windows_drives(&output.stdout)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_partitions() -> Result<Vec<TargetInfo>, DeviceError> {
+    use std::process::Command;
+
+    let script = r#"$vols = @{}; Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { $vols[[string]$_.DriveLetter] = $_ }; Get-Partition | Sort-Object DiskNumber,PartitionNumber | Select-Object DiskNumber,PartitionNumber,DriveLetter,Size,Offset,Type,@{n='FileSystem';e={$vols[[string]$_.DriveLetter].FileSystem}},@{n='Label';e={$vols[[string]$_.DriveLetter].FileSystemLabel}} | ConvertTo-Json -Compress"#;
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map_err(|error| DeviceError::Enumeration(format!("running PowerShell: {error}")))?;
+    if !output.status.success() {
+        return Err(DeviceError::Enumeration(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    parse_windows_partitions(&output.stdout)
 }
 
 #[cfg(target_os = "macos")]
@@ -363,22 +524,35 @@ fn macos_targets() -> Result<Vec<TargetInfo>, DeviceError> {
         ));
     }
 
-    let mut targets = Vec::new();
-    for identifier in parse_diskutil_list(&String::from_utf8_lossy(&listed.stdout)) {
-        let device = format!("/dev/{identifier}");
-        let Ok(output) = Command::new("diskutil")
-            .args(["info", "-plist", &device])
-            .output()
-        else {
-            continue;
-        };
-        if output.status.success() {
-            if let Some(target) = parse_diskutil_info(&String::from_utf8_lossy(&output.stdout)) {
-                targets.push(target);
-            }
+    let text = String::from_utf8_lossy(&listed.stdout);
+    let mut disks = Vec::new();
+    for identifier in parse_diskutil_list(&text) {
+        if let Some(target) = diskutil_info(&identifier) {
+            disks.push(target);
         }
     }
-    Ok(targets)
+    let mut partitions = Vec::new();
+    for identifier in parse_diskutil_partitions(&text) {
+        if let Some(target) = diskutil_info(&identifier) {
+            partitions.push(target);
+        }
+    }
+    Ok(with_inherited_disks(disks, partitions))
+}
+
+#[cfg(target_os = "macos")]
+fn diskutil_info(identifier: &str) -> Option<TargetInfo> {
+    use std::process::Command;
+
+    let device = format!("/dev/{identifier}");
+    let output = Command::new("diskutil")
+        .args(["info", "-plist", &device])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_diskutil_info(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// One entry per physical device: whole disks and optical drives.  Partitions
@@ -519,6 +693,18 @@ pub fn resolve_disk_path(target: &TargetInfo) -> PathBuf {
     if target.is_image() {
         return target.path.clone();
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(parent) = &target.parent {
+            return PathBuf::from(format!(r"\\.\{parent}"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(parent) = &target.parent {
+            return PathBuf::from(format!("/dev/r{parent}"));
+        }
+    }
     if let Some(parent) = &target.parent {
         let candidate = PathBuf::from("/dev").join(parent);
         if candidate.exists() {
@@ -567,21 +753,56 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Windows/macOS have no `/proc`; the enumeration itself reports the mount
+/// points, and an attached volume is treated as read/write (the conservative
+/// choice for repair gates).
+fn fallback_mount_entries(
+    target: &TargetInfo,
+    children: &[(PathBuf, Vec<String>)],
+) -> Vec<MountEntry> {
+    let mut entries = Vec::new();
+    for mount in &target.mountpoints {
+        entries.push(MountEntry {
+            source: target.path.display().to_string(),
+            target: PathBuf::from(mount),
+            fstype: target.filesystem.clone().unwrap_or_default(),
+            options: "rw".to_string(),
+        });
+    }
+    for (path, mounts) in children {
+        for mount in mounts {
+            entries.push(MountEntry {
+                source: path.display().to_string(),
+                target: PathBuf::from(mount),
+                fstype: String::new(),
+                options: "rw".to_string(),
+            });
+        }
+    }
+    entries
+}
+
 /// Mount entries related to the target.  For a whole disk, mounts of child
 /// partitions are included so a repair can refuse to touch a busy disk.
 pub fn related_mounts(target: &TargetInfo) -> Vec<MountEntry> {
     let mut sources: Vec<PathBuf> = vec![target.path.clone()];
+    let mut children: Vec<(PathBuf, Vec<String>)> = Vec::new();
     if target.kind == TargetKind::Disk || target.kind == TargetKind::Optical {
         if let Ok(targets) = list_targets() {
             for child in targets {
                 if child.parent.as_deref() == Some(target.name.as_str()) {
-                    sources.push(child.path);
+                    sources.push(child.path.clone());
+                    children.push((child.path, child.mountpoints));
                 }
             }
         }
     }
 
-    util::mounts()
+    let entries = util::mounts();
+    if entries.is_empty() {
+        return fallback_mount_entries(target, &children);
+    }
+    entries
         .into_iter()
         .filter(|entry| {
             let source = PathBuf::from(&entry.source);
@@ -1012,10 +1233,18 @@ mod tests {
    0:      GUID_partition_scheme                        *500.3 GB   disk0\n\
 /dev/disk2 (external, physical):\n\
    0:     FDisk_partition_scheme                        *15.9 GB    disk2\n\
+   1:                 DOS_FAT_32 CARD                    7.8 GB     disk2s1\n\
+   2:                  Linux Swap                    8.1 GB     disk2s2\n\
 /dev/disk4 (disk image):\n";
         assert_eq!(parse_diskutil_list(list), vec!["disk0", "disk2"]);
+        assert_eq!(
+            parse_diskutil_partitions(list),
+            vec!["disk2s1", "disk2s2"]
+        );
         assert!(!is_partition_identifier("disk2"));
         assert!(is_partition_identifier("disk2s1"));
+        assert_eq!(whole_disk_identifier("disk2s3"), Some("disk2"));
+        assert_eq!(whole_disk_identifier("disk10"), Some("disk10"));
 
         let info = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -1038,5 +1267,96 @@ mod tests {
         assert_eq!(target.logical_sector_size, 512);
         assert_eq!(target.rotational, Some(true));
         assert!(target.removable);
+
+        let partition = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>DeviceIdentifier</key><string>disk2s1</string>
+  <key>ParentWholeDisk</key><string>disk2</string>
+  <key>VolumeName</key><string>CARD</string>
+  <key>FilesystemType</key><string>msdos</string>
+  <key>MountPoint</key><string>/Volumes/CARD</string>
+  <key>TotalSize</key><integer>15900000000</integer>
+  <key>DeviceBlockSize</key><integer>512</integer>
+  <key>RemovableMedia</key><true/>
+  <key>VirtualOrPhysical</key><string>Physical</string>
+</dict></plist>"#;
+        let target = parse_diskutil_info(partition).expect("partition");
+        assert_eq!(target.kind, TargetKind::Partition);
+        assert_eq!(target.name, "disk2s1");
+        assert_eq!(target.path, PathBuf::from("/dev/rdisk2s1"));
+        assert_eq!(target.parent.as_deref(), Some("disk2"));
+        assert_eq!(target.filesystem.as_deref(), Some("msdos"));
+        assert_eq!(target.label.as_deref(), Some("CARD"));
+        assert_eq!(target.mountpoints, vec!["/Volumes/CARD"]);
+    }
+
+    #[test]
+    fn parses_windows_partition_json_and_skips_letterless_entries() {
+        let json = br#"[
+          {"DiskNumber":0,"PartitionNumber":1,"DriveLetter":"C","Size":499000000000,"Offset":1048576,"Type":"GPT:Basic Data","FileSystem":"NTFS","Label":"System"},
+          {"DiskNumber":0,"PartitionNumber":2,"DriveLetter":null,"Size":104857600,"Offset":500000000000,"Type":"GPT:EFI","FileSystem":null,"Label":null}
+        ]"#;
+        let targets = parse_windows_partitions(json).expect("parsed");
+        assert_eq!(targets.len(), 1);
+        let partition = &targets[0];
+        assert_eq!(partition.name, "C:");
+        assert_eq!(partition.path, PathBuf::from(r"\\.\C:"));
+        assert_eq!(partition.kind, TargetKind::Partition);
+        assert_eq!(partition.parent.as_deref(), Some("PhysicalDrive0"));
+        assert_eq!(partition.filesystem.as_deref(), Some("NTFS"));
+        assert_eq!(partition.label.as_deref(), Some("System"));
+        assert_eq!(partition.mountpoints, vec!["C:\\"]);
+    }
+
+    #[test]
+    fn mmc_transport_is_flash_not_ssd() {
+        let mut target = image_target(PathBuf::from("card.img"), 1024);
+        target.kind = TargetKind::Disk;
+        target.transport = Some("mmc".to_string());
+        target.rotational = Some(false);
+        target.removable = false;
+        assert_eq!(target.media_type(), "flash");
+    }
+
+    #[test]
+    fn partitions_inherit_parent_disk_identity() {
+        let disks = parse_windows_drives(
+            br#"[{"Index":1,"Model":"Ultra USB","SerialNumber":"S9","Size":16000000000,"InterfaceType":"USB","MediaType":"Removable Media"}]"#,
+        )
+        .unwrap();
+        let partitions = parse_windows_partitions(
+            br#"[{"DiskNumber":1,"PartitionNumber":1,"DriveLetter":"E","Size":15900000000,"FileSystem":"exFAT","Label":"CARD"}]"#,
+        )
+        .unwrap();
+        let merged = with_inherited_disks(disks, partitions);
+        assert_eq!(merged.len(), 2);
+        let partition = merged
+            .iter()
+            .find(|target| target.kind == TargetKind::Partition)
+            .expect("partition");
+        assert_eq!(partition.transport.as_deref(), Some("USB"));
+        assert_eq!(partition.model.as_deref(), Some("Ultra USB"));
+        assert_eq!(partition.serial.as_deref(), Some("S9"));
+        assert!(partition.removable);
+    }
+
+    #[test]
+    fn platform_mount_fallback_treats_attached_volumes_as_busy() {
+        let mut target = image_target(PathBuf::from("disk.img"), 1024);
+        target.kind = TargetKind::Disk;
+        target.filesystem = Some("exfat".to_string());
+        target.mountpoints = vec!["/Volumes/CARD".to_string()];
+        let entries = fallback_mount_entries(
+            &target,
+            &[(
+                PathBuf::from("/dev/rdisk2s1"),
+                vec!["/Volumes/CARD2".to_string()],
+            )],
+        );
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.is_read_write()));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.target == PathBuf::from("/Volumes/CARD2")));
     }
 }

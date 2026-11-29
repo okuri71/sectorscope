@@ -7,7 +7,7 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 | Milestone | State |
 | --- | --- |
-| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7` |
+| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7`, `m8a`, `m8b`, `m8c` |
 | M1 triage + history | Done |
 | M2 image-first acquisition | Done |
 | M3 FAT12/16/32 salvage + space gate + export/verify | Done |
@@ -19,14 +19,15 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- `a8cc344` M8: refine flash telemetry and add platform scaffolds (tag
-  `m8b`): SD CSD/SSR parsing (capacity, speed class, UHS, AU size), eMMC
-  `life_time`/`pre_eol_info` grading, USB bridge VID/PID/speed, and
-  Windows/macOS enumeration with parsers that run on Linux. **104 core tests
-  pass.**
+- M8: platform partitions/mounts, flash-telemetry docs and real-card fixes
+  (tag `m8c`): Windows `Get-Partition`/`Get-Volume` and macOS partition/mount
+  enumeration, MMC media labelled `flash`, a dedicated
+  `docs/flash-telemetry.md`, and an off-by-one SD CID serial/date decode found
+  on a real card. **108 core tests pass.**
 
-Earlier: `0757f21` M8 HFS+ preview (tag `m8a`), `370d8f5` M7 re-link (tag
-`m7`; `m7a` is the earlier FAT-only slice), `017ee67` M6 NTFS (tag `m6b`),
+Earlier: `a8cc344` M8 flash telemetry + platform scaffolds (tag `m8b`),
+`0757f21` M8 HFS+ preview (tag `m8a`), `370d8f5` M7 re-link (tag `m7`;
+`m7a` is the earlier FAT-only slice), `017ee67` M6 NTFS (tag `m6b`),
 `b5260d9` ext4 orphan preview, `6a9961c` exFAT + ext4, `42759ef` M7 FAT.
 
 ## Read these first
@@ -36,6 +37,7 @@ Earlier: `0757f21` M8 HFS+ preview (tag `m8a`), `370d8f5` M7 re-link (tag
 - `docs/fat-salvage.md` — export-first pipeline for FAT/exFAT/ext4/NTFS.
 - `docs/relink.md` — re-link gates, journal, exFAT details, GUI, limits.
 - `docs/health.md` — SMART, flash identity, SD CID age and wear.
+- `docs/flash-telemetry.md` — SD CSD/SSR and eMMC lifetime register layouts.
 - `docs/testing.md` — every feature exercised without root.
 - `crates/core/src/relink.rs` — FAT/exFAT planner, journal, apply, undo.
 - `crates/core/src/flash.rs` — sysfs/SD CID/USB identity and flash health.
@@ -47,7 +49,7 @@ Earlier: `0757f21` M8 HFS+ preview (tag `m8a`), `370d8f5` M7 re-link (tag
 
 ```sh
 cd sectorscope
-cargo test -p sectorscope-core          # 104 passed
+cargo test -p sectorscope-core          # 108 passed
 cargo check --workspace                 # GUI included
 cargo build -p sectorscope-cli
 ./target/debug/sectorscope-cli selftest
@@ -126,24 +128,45 @@ because writing a real exFAT volume needs mounting.
 
 `device.rs` now has real entry points for Windows and macOS:
 
-- Windows: `list_targets()` runs PowerShell `Get-CimInstance Win32_DiskDrive`;
-  `parse_windows_drives` maps the JSON to `TargetInfo`, and
-  `inspect_target` resolves `\\.\PhysicalDriveN` through enumeration.
+- Windows: `list_targets()` runs PowerShell `Get-CimInstance Win32_DiskDrive`
+  plus a joined `Get-Partition`/`Get-Volume` query;
+  `parse_windows_drives`/`parse_windows_partitions` map the JSON to disks and
+  lettered partitions with `C:\` mount points, and `inspect_target` resolves
+  `\\.\PhysicalDriveN` through enumeration. Letterless partitions are skipped
+  until an openable volume path exists.
 - macOS: `list_targets()` runs `diskutil list` then `diskutil info -plist` per
-  physical whole disk; `parse_diskutil_list`/`parse_diskutil_info` are the
-  seams, and `/dev/rdiskN` is the read path.
+  whole disk and partition; `parse_diskutil_list`,
+  `parse_diskutil_partitions` and `parse_diskutil_info` are the seams, and
+  `/dev/rdiskN` is the read path. Volume name, filesystem and mount point come
+  from the same plist.
+- Both enrich partitions from their parent disk and treat an attached volume as
+  busy through `fallback_mount_entries` (no `/proc` on those hosts).
 
 Both parsers have unit tests that run on Linux. **No Windows or macOS build or
-run has been performed here**; partitions, mounts, SMART, check/repair and the
-GUI are still Linux-only. Keep `docs/platforms.md` honest.
+run has been performed here**; SMART, check/repair and the GUI are still
+Linux-only. Keep `docs/platforms.md` honest.
+
+## Real hardware check (2026-11-29)
+
+An 8 GB SD card in a Realtek `0bda:0129` USB reader was read end to end:
+
+- CID decoded to TM/SE08G, serial `12345678`, manufactured 2014-09.
+- CSD gave 7.75 GB, 512-byte blocks; SSR gave Class 10, U1 and an 8 MiB AU.
+- No SMART (expected through this bridge); the card graded `AGING` because it
+  is 12.2 years old with no wear telemetry.
+- The GUI **Health** card showed the same fields without overflow.
+
+This run exposed an off-by-one SD CID serial/date decode (PSN is `[9..13]`,
+MDT year is `((b[13] & 0x0f) << 4) | (b[14] >> 4)`, month is `b[14] & 0x0f`)
+and a decimal-only sysfs serial override; both are fixed and covered by tests.
 
 ## Remaining M8 validation
 
-1. **Real flash hardware.** No USB/SD/eMMC device was available, so CID/CSD,
-   SSR, `life_time` and bridge IDs are synthetic-image/sysfs-fixture tested
-   only. Validate on a real card and eMMC before calling the fields confirmed.
+1. **eMMC hardware.** Still no eMMC device, so `life_time`/`pre_eol_info` are
+   fixture-tested only. Validate on an eMMC 5.0+ host before calling those
+   fields confirmed.
 2. **Windows/macOS.** Compile and exercise the scaffolds on those hosts, then
-   add partitions, mount state and check/repair per platform.
+   add SMART, check/repair and GUI support per platform.
 
 ## Important register layouts (for the next session)
 
@@ -175,13 +198,14 @@ GUI are still Linux-only. Keep `docs/platforms.md` honest.
   paths, partial files truncated, no cluster stealing, no NTFS/ext4 writes.
 - exFAT system files are normally contiguous even when their FAT chain is not
   populated; `read_exfat_stream` falls back to consecutive clusters.
-- SD CID is big-endian 16 bytes: OEM at `[1..3]`, product `[3..8]`, serial
-  `[8..12]`, manufacture date `[12..14]` (month `0x0F` high nibble, year offset
-  2000).
+- SD CID is big-endian 16 bytes: OEM `[1..3]`, product `[3..8]`, PRV `[8]`,
+  serial `[9..13]`, MDT year = `((b[13] & 0x0f) << 4) | (b[14] >> 4)` plus
+  2000, month = `b[14] & 0x0f`. The kernel's `serial` attribute is hex, not
+  decimal.
 
 ## Definition of done for the next session
 
-- `cargo test -p sectorscope-core` green (currently 104).
+- `cargo test -p sectorscope-core` green (currently 108).
 - `cargo check --workspace` green.
 - HFS+ preview, export and verify demonstrated on the synthetic image.
 - Flash CSD/SSR/eMMC/USB parsing covered by tests; platform parsers covered.

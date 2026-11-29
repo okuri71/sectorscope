@@ -54,12 +54,15 @@ The code already gates repair on "block device + root"; the Windows port would
 replace "root" with "elevated administrator token".
 
 **Current scaffold:** `device.rs` runs PowerShell to read `Win32_DiskDrive`
-and maps index/model/serial/size/interface/media type to `TargetInfo`. The
-JSON mapping has an ordinary unit test that runs on Linux; the PowerShell call,
-raw reads and `\\.\PhysicalDriveN` path handling have **not** been compiled or
-executed on Windows here. Partitions, mount state, SMART and check/repair are
-still Linux-only, so treat the Windows entry as a starting point, not a
-supported build.
+and maps index/model/serial/size/interface/media type to `TargetInfo`. A second
+query joins `Get-Partition` with `Get-Volume` to add lettered partitions with
+their filesystem, label and `C:\` mount point; partitions inherit the parent
+disk's model/transport/removable state, and a mounted volume counts as busy
+for the repair gates. The JSON mappings have unit tests that run on Linux; the
+PowerShell calls, raw reads and `\\.\PhysicalDriveN` path handling have **not**
+been compiled or executed on Windows here. Partitions without a drive letter,
+SMART and check/repair are still Linux-only, so treat the Windows entry as a
+starting point, not a supported build.
 
 ### macOS
 
@@ -69,12 +72,15 @@ cover HFS+; APFS has no offline fsck and is intentionally guidance-only.
 `smartctl` works for many internal and USB drives. System Integrity Protection
 and Full Disk Access/TCC must be handled by the installer.
 
-**Current scaffold:** `device.rs` parses physical whole disks from
-`diskutil list`, then `diskutil info -plist` into `TargetInfo` (name, media
-name, total size, block size, removable/ejectable, solid-state and bus
-protocol). The plain-text and plist parsers have unit tests that run on Linux;
-the `diskutil` calls themselves have **not** been compiled or run on macOS
-here. Partitions, mount state and APFS/HFS+ check/repair are still Linux-only.
+**Current scaffold:** `device.rs` parses physical whole disks and partitions
+from `diskutil list`, then `diskutil info -plist` into `TargetInfo` (name,
+media name, total size, block size, removable/ejectable, solid-state, bus
+protocol, volume name, filesystem and mount point). Partitions inherit the
+parent disk's identity, and a mounted volume counts as busy for the repair
+gates. The plain-text and plist parsers have unit tests that run on Linux; the
+`diskutil` calls themselves have **not** been compiled or run on macOS here.
+APFS/HFS+ check/repair and the Apple-specific raw-device quirks are still
+Linux-only.
 
 ### macOS Catalina 10.15 (extra version)
 
