@@ -22,8 +22,8 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 13 | Check possible recovery by filetype | Done | `carve::survey` per-type table; JPEG/PNG/PDF/ZIP/GIF |
 | 14 | Written in Rust | Done | Workspace is 100% Rust; external fsck/SMART tools are invoked as subprocesses |
 | 15 | Linux | Done | First-class target |
-| 16 | Windows | Partial (scaffold) | `device.rs` maps `Win32_DiskDrive` JSON and joined `Get-Partition`/`Get-Volume` data to disks and lettered partitions, including mount points; parsers are unit-tested, the PowerShell calls and raw reads are untested. No SMART or check/repair yet. See `platforms.md` |
-| 17 | Apple macOS | Partial (scaffold) | `device.rs` parses `diskutil list` and `diskutil info -plist` into whole disks and partitions with volume name, filesystem and mount point; parsers are unit-tested, the commands are untested. APFS is read-only guidance only. See `platforms.md` |
+| 16 | Windows | Partial (scaffold) | `device.rs` maps `Win32_DiskDrive` JSON and joined `Get-Partition`/`Get-Volume` data to disks and lettered partitions with mount points; `smart.rs` uses `smartctl.exe`; `fs.rs` plans `chkdsk` read-only/repair behind the same gates. Parsers and plans are unit-tested; the Windows commands and raw reads are untested, and elevation detection is not implemented. See `platforms.md` |
+| 17 | Apple macOS | Partial (scaffold) | `device.rs` parses `diskutil list` and `diskutil info -plist` into whole disks and partitions with volume name, filesystem and mount point; `smart.rs` normalizes `/dev/rdiskN` to `/dev/diskN`; `fs.rs` plans `fsck_hfs`/`fsck_msdos`/`fsck_exfat` with `-n`/`-y`. Parsers and plans are unit-tested; the macOS commands are untested. APFS stays guidance-only. See `platforms.md` |
 | 18 | Extra Windows 95 version | Not feasible | Modern Rust requires ≥ Win10-class APIs; fallback documented in `windows95.md` |
 | 19 | Extra macOS Catalina 10.15 version | Roadmap | Needs an older toolchain/`eframe` pin and notarisation; see `catalina.md` |
 | 20 | CLI version for recovery mode | Done | `sectorscope-cli recover … [--extract]` |

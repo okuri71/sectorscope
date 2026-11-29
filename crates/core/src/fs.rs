@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -281,6 +281,160 @@ fn ntfs_metadata(target: &TargetInfo) -> FsMetadata {
 }
 
 fn build_plans(fstype: &str, target: &TargetInfo) -> (Option<CheckPlan>, Option<CheckPlan>) {
+    #[cfg(target_os = "windows")]
+    {
+        return windows_plans(fstype, target);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos_plans(fstype, target);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        linux_plans(fstype, target)
+    }
+}
+
+/// Volume letter derived from a Windows mount point or `C:` target name.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_volume(target: &TargetInfo) -> Option<String> {
+    target
+        .mountpoints
+        .iter()
+        .find_map(|mount| {
+            let letter = mount.chars().next()?;
+            if letter.is_ascii_alphabetic() && mount[letter.len_utf8()..].starts_with(':') {
+                Some(format!("{letter}:"))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let name = target.name.trim_end_matches(':');
+            (name.len() == 1 && name.chars().next()?.is_ascii_alphabetic())
+                .then(|| format!("{name}:"))
+        })
+}
+
+/// macOS fsck tools want `/dev/diskN`; the GUI's read path uses `/dev/rdiskN`.
+fn macos_device_path(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = name.strip_prefix("rdisk") {
+        return Path::new("/dev").join(format!("disk{rest}"));
+    }
+    path.to_path_buf()
+}
+
+/// Windows check/repair planning. `chkdsk` without `/f` only reports; `/f`
+/// repairs and is behind the same backup + exact-confirmation gates as Linux.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_plans(
+    fstype: &str,
+    target: &TargetInfo,
+) -> (Option<CheckPlan>, Option<CheckPlan>) {
+    let Some(volume) = windows_volume(target) else {
+        return (None, None);
+    };
+    match fstype {
+        "ntfs" | "vfat" | "fat" | "fat16" | "fat32" | "msdos" | "exfat" => (
+            make_plan(
+                &["chkdsk.exe", "chkdsk"],
+                &[volume.as_str()],
+                true,
+                true,
+                "Windows built-in chkdsk",
+                None,
+            ),
+            make_plan(
+                &["chkdsk.exe", "chkdsk"],
+                &[volume.as_str(), "/f"],
+                false,
+                true,
+                "Windows built-in chkdsk",
+                Some(
+                    "chkdsk /f repairs the volume and may dismount it. Image or clone the \
+                     volume first whenever possible."
+                        .to_string(),
+                ),
+            ),
+        ),
+        _ => (None, None),
+    }
+}
+
+/// macOS check/repair planning. APFS has no offline fsck, so it stays guidance.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_plans(
+    fstype: &str,
+    target: &TargetInfo,
+) -> (Option<CheckPlan>, Option<CheckPlan>) {
+    let device = macos_device_path(&target.path).display().to_string();
+    match fstype {
+        "hfs" | "hfsplus" => (
+            make_plan(
+                &["fsck_hfs"],
+                &["-n", &device],
+                true,
+                true,
+                "macOS built-in fsck_hfs",
+                None,
+            ),
+            make_plan(
+                &["fsck_hfs"],
+                &["-f", "-y", &device],
+                false,
+                true,
+                "macOS built-in fsck_hfs",
+                Some(
+                    "fsck_hfs -y repairs automatically. Clone the volume before repairing \
+                     heavily damaged HFS+ metadata."
+                        .to_string(),
+                ),
+            ),
+        ),
+        "vfat" | "fat" | "fat16" | "fat32" | "msdos" => (
+            make_plan(
+                &["fsck_msdos"],
+                &["-n", &device],
+                true,
+                true,
+                "macOS built-in fsck_msdos",
+                None,
+            ),
+            make_plan(
+                &["fsck_msdos"],
+                &["-y", &device],
+                false,
+                true,
+                "macOS built-in fsck_msdos",
+                Some("fsck_msdos -y repairs FAT metadata automatically.".to_string()),
+            ),
+        ),
+        "exfat" => (
+            make_plan(
+                &["fsck_exfat"],
+                &["-n", &device],
+                true,
+                true,
+                "macOS built-in fsck_exfat",
+                None,
+            ),
+            make_plan(
+                &["fsck_exfat"],
+                &["-y", &device],
+                false,
+                true,
+                "macOS built-in fsck_exfat",
+                Some("fsck_exfat -y repairs exFAT metadata automatically.".to_string()),
+            ),
+        ),
+        _ => (None, None),
+    }
+}
+
+fn linux_plans(fstype: &str, target: &TargetInfo) -> (Option<CheckPlan>, Option<CheckPlan>) {
     let device = target.path.display().to_string();
     let needs_root = !target.is_image();
 
@@ -474,6 +628,7 @@ fn make_plan(
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| tool_candidates.first().copied().unwrap_or("fsck").to_string());
     let mut command_parts = Vec::new();
+    #[cfg(unix)]
     if needs_root && !util::is_root() {
         command_parts.push("sudo".to_string());
     }
@@ -654,5 +809,46 @@ mod tests {
     #[test]
     fn nonexistent_target_does_not_panic() {
         assert!(!Path::new("/definitely/not/here").exists());
+    }
+
+    #[test]
+    fn windows_plans_use_chkdsk_and_gate_repair() {
+        let mut target = image_target();
+        target.kind = TargetKind::Partition;
+        target.name = "C:".to_string();
+        target.path = PathBuf::from(r"\\.\C:");
+        target.mountpoints = vec!["C:\\".to_string()];
+        target.filesystem = Some("ntfs".to_string());
+
+        let (check, repair) = windows_plans("ntfs", &target);
+        let check = check.expect("check plan");
+        assert!(check.read_only);
+        assert!(check.args.contains(&"C:".to_string()));
+        assert_eq!(check.install_hint.as_deref(), Some("Windows built-in chkdsk"));
+        let repair = repair.expect("repair plan");
+        assert!(!repair.read_only);
+        assert!(repair.args.contains(&"/f".to_string()));
+        assert!(repair.warning.is_some());
+    }
+
+    #[test]
+    fn macos_plans_use_raw_disk_paths_and_fsck() {
+        let mut target = image_target();
+        target.kind = TargetKind::Partition;
+        target.path = PathBuf::from("/dev/rdisk2s1");
+        target.mountpoints = vec!["/Volumes/CARD".to_string()];
+        target.filesystem = Some("hfsplus".to_string());
+
+        let (check, repair) = macos_plans("hfsplus", &target);
+        let check = check.expect("check plan");
+        assert!(check.read_only);
+        assert!(check.args.contains(&"/dev/disk2s1".to_string()));
+        assert!(!check.args.iter().any(|arg| arg.contains("rdisk")));
+        let repair = repair.expect("repair plan");
+        assert!(!repair.read_only);
+        assert!(repair.args.contains(&"-y".to_string()));
+        assert!(repair.warning.is_some());
+
+        assert!(macos_plans("apfs", &target).0.is_none());
     }
 }

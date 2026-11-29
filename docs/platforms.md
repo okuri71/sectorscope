@@ -8,10 +8,10 @@ is the honest status, not a marketing claim.
 | Build the workspace | **Yes** | Core/CLI likely; GUI untested | Core/CLI likely; GUI untested |
 | Device enumeration | **Yes** (`lsblk` + sysfs) | **Scaffolded, untested** (`Win32_DiskDrive` via PowerShell) | **Scaffolded, untested** (`diskutil list` / `info -plist`) |
 | Raw read access | **Yes** (`/dev/sdX`) | **Scaffolded, untested** (`\\.\PhysicalDriveN`) | **Scaffolded, untested** (`/dev/rdiskN`) |
-| SMART | **Yes** (`smartctl`) | Planned (`smartctl`) | Planned (`smartctl`) |
+| SMART | **Yes** (`smartctl`) | **Scaffolded, untested** (`smartctl.exe`) | **Scaffolded, untested** (`smartctl`, `/dev/diskN`) |
 | Filesystem metadata | **Yes** (ext/NTFS) | Planned | Planned |
-| Read-only check | **Yes** | Planned (`chkdsk /scan` read-only mode) | Planned (`fsck -n`) |
-| Repair | **Yes** (gated) | Planned (`chkdsk /f`, gated) | Planned (`fsck -y`, gated) |
+| Read-only check | **Yes** | **Scaffolded, untested** (`chkdsk X:`) | **Scaffolded, untested** (`fsck_hfs`/`fsck_msdos`/`fsck_exfat -n`) |
+| Repair | **Yes** (gated) | **Scaffolded, untested** (`chkdsk X: /f`, same gates) | **Scaffolded, untested** (`fsck_* -y`, same gates) |
 | Surface scan | **Yes** | Planned | Planned |
 | Carving | **Yes** | Portable core, needs raw I/O shim | Portable core, needs raw I/O shim |
 | GUI | **Yes** (X11/Wayland) | `eframe` supports it; untested | `eframe` supports it; untested |
@@ -60,9 +60,12 @@ their filesystem, label and `C:\` mount point; partitions inherit the parent
 disk's model/transport/removable state, and a mounted volume counts as busy
 for the repair gates. The JSON mappings have unit tests that run on Linux; the
 PowerShell calls, raw reads and `\\.\PhysicalDriveN` path handling have **not**
-been compiled or executed on Windows here. Partitions without a drive letter,
-SMART and check/repair are still Linux-only, so treat the Windows entry as a
-starting point, not a supported build.
+been compiled or executed on Windows here. Partitions without a drive letter
+are skipped. SMART runs through `smartctl.exe` with the same JSON parser as
+Linux, and check/repair plans use `chkdsk X:` / `chkdsk X: /f` behind the same
+backup and exact-`REPAIR` gates; execution still needs an elevation check that
+this scaffold does not implement yet. Treat the Windows entry as a starting
+point, not a supported build.
 
 ### macOS
 
@@ -79,8 +82,11 @@ protocol, volume name, filesystem and mount point). Partitions inherit the
 parent disk's identity, and a mounted volume counts as busy for the repair
 gates. The plain-text and plist parsers have unit tests that run on Linux; the
 `diskutil` calls themselves have **not** been compiled or run on macOS here.
-APFS/HFS+ check/repair and the Apple-specific raw-device quirks are still
-Linux-only.
+SMART uses `smartctl` with the raw `/dev/rdiskN` path normalized to
+`/dev/diskN`, and check/repair plans use the built-in `fsck_hfs`, `fsck_msdos`
+and `fsck_exfat` (`-n` for read-only, `-y` for gated repair). APFS still has no
+offline fsck and remains guidance-only; execution and TCC permissions are
+untested.
 
 ### macOS Catalina 10.15 (extra version)
 

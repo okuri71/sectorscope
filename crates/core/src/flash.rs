@@ -839,6 +839,40 @@ mod tests {
     }
 
     #[test]
+    fn reads_emmc_sysfs_directory_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (name, value) in [
+            ("type", "MMC"),
+            ("name", "MMC04G"),
+            ("date", "06/2020"),
+            ("manfid", "0x000015"),
+            ("oemid", "0x0100"),
+            ("serial", "0x12345678"),
+            ("fwrev", "0x1"),
+            ("life_time", "0x09 0x02"),
+            ("pre_eol_info", "0x02"),
+        ] {
+            std::fs::write(root.join(name), format!("{value}\n")).unwrap();
+        }
+
+        let (sd, mmc) = read_mmc_device(root);
+        assert!(sd.is_none());
+        let mmc = mmc.expect("eMMC info");
+        assert_eq!(mmc.name.as_deref(), Some("MMC04G"));
+        assert_eq!(mmc.manufacture_date.as_deref(), Some("2020-06"));
+        assert_eq!(mmc.serial, Some(0x1234_5678));
+        assert_eq!(mmc.life_time_a, Some(9));
+        assert_eq!(mmc.life_time_b, Some(2));
+        assert_eq!(mmc.life_used_percent, Some(85));
+        assert_eq!(mmc.pre_eol_info, Some(2));
+        assert_eq!(
+            mmc.pre_eol.as_deref(),
+            Some("warning (80% of reserved blocks used)")
+        );
+    }
+
+    #[test]
     fn identifies_usb_bridge_vid_and_pid() {
         let dir = tempfile::tempdir().unwrap();
         // sysfs nests the interface (1-2:1.0) under the USB device (1-2).

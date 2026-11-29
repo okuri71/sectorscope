@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,21 @@ fn apply(
     reasons.push(reason);
 }
 
+/// smartctl wants `/dev/diskN` on macOS; SectorScope reads `/dev/rdiskN`.
+/// Other platforms (including Windows `\\.\PhysicalDriveN`) pass through.
+pub fn smart_device_path(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = name.strip_prefix("rdisk") {
+        return path
+            .parent()
+            .unwrap_or_else(|| Path::new("/dev"))
+            .join(format!("disk{rest}"));
+    }
+    path.to_path_buf()
+}
+
 /// Read SMART data through smartmontools.  smartctl is intentionally used
 /// instead of reimplementing dozens of vendor protocols: it is the de-facto
 /// portable back-end on Linux, macOS and Windows.
@@ -136,7 +152,7 @@ pub fn read_smart(target: &TargetInfo) -> SmartInfo {
         );
     };
 
-    let disk = target.parent_disk_path();
+    let disk = smart_device_path(&target.parent_disk_path());
     let mut attempts: Vec<Vec<String>> = vec![vec!["-a".into(), "-j".into()]];
     if target
         .transport
@@ -614,6 +630,22 @@ mod tests {
         };
         let health = assess(&smart, Some(true));
         assert_eq!(health.grade, HealthGrade::Critical);
+    }
+
+    #[test]
+    fn raw_disk_path_is_normalised_for_smartctl() {
+        assert_eq!(
+            smart_device_path(Path::new("/dev/rdisk2")),
+            PathBuf::from("/dev/disk2")
+        );
+        assert_eq!(
+            smart_device_path(Path::new("/dev/sda")),
+            PathBuf::from("/dev/sda")
+        );
+        assert_eq!(
+            smart_device_path(Path::new(r"\\.\PhysicalDrive0")),
+            PathBuf::from(r"\\.\PhysicalDrive0")
+        );
     }
 
     #[test]

@@ -3204,71 +3204,8 @@ impl SectorScopeApp {
                                 .num_columns(2)
                                 .spacing([16.0, 4.0])
                                 .show(ui, |ui| {
-                                    kv(ui, "Transport", item.flash.transport.clone());
-                                    kv(
-                                        ui,
-                                        "Capacity",
-                                        util::human_bytes(item.flash.capacity_bytes),
-                                    );
-                                    if let Some(card) = &item.flash.sd {
-                                        kv(
-                                            ui,
-                                            "SD card",
-                                            format!("{} {}", card.oem_id, card.product),
-                                        );
-                                        if let Some(date) = &card.manufacture_date {
-                                            kv(ui, "Manufactured", date.clone());
-                                        }
-                                        if let Some(age) = card.age_years {
-                                            kv(ui, "Card age", format!("{age:.1} years"));
-                                        }
-                                        if let Some(status) = &card.status {
-                                            if let Some(class) = &status.speed_class {
-                                                kv(ui, "Speed class", class.clone());
-                                            }
-                                            if let Some(grade) = &status.uhs_speed_grade {
-                                                kv(ui, "UHS grade", grade.clone());
-                                            }
-                                        }
-                                        if let Some(capacity) = card.capacity_bytes {
-                                            kv(
-                                                ui,
-                                                "CSD capacity",
-                                                util::human_bytes(capacity),
-                                            );
-                                        }
-                                    }
-                                    if let Some(mmc) = &item.flash.mmc {
-                                        if let Some(name) = &mmc.name {
-                                            kv(ui, "eMMC", name.clone());
-                                        }
-                                        if let Some(date) = &mmc.manufacture_date {
-                                            kv(ui, "Manufactured", date.clone());
-                                        }
-                                        if let Some(percent) = mmc.life_used_percent {
-                                            kv(ui, "Life used", format!("about {percent}%"));
-                                        }
-                                        if let Some(eol) = &mmc.pre_eol {
-                                            kv(ui, "Pre-EOL", eol.clone());
-                                        }
-                                    }
-                                    if let Some(bridge) = &item.flash.usb {
-                                        kv(
-                                            ui,
-                                            "USB bridge",
-                                            format!(
-                                                "{}:{} {}",
-                                                bridge.vid,
-                                                bridge.pid,
-                                                bridge.product.as_deref().unwrap_or("unknown")
-                                            ),
-                                        );
-                                    }
-                                    if let Some(used) = item.smart.nvme_percentage_used {
-                                        kv(ui, "Endurance used", format!("{used}%"));
-                                    }
-                                    if let Some(errors) = item.smart.nvme_media_errors {
-                                        kv(ui, "Media errors", errors.to_string());
+                                    for (label, value) in flash_detail_rows(&item.flash) {
+                                        kv(ui, &label, value);
                                     }
                                 });
                             ui.label(
@@ -5544,6 +5481,76 @@ fn kv(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
     ui.end_row();
 }
 
+/// The Health-tab flash rows, separated from egui so they can be tested with
+/// synthetic SD/eMMC reports on a build host with no display.
+fn flash_detail_rows(flash: &FlashHealth) -> Vec<(String, String)> {
+    let mut rows = vec![
+        ("Transport".to_string(), flash.transport.clone()),
+        (
+            "Capacity".to_string(),
+            util::human_bytes(flash.capacity_bytes),
+        ),
+    ];
+    if let Some(card) = &flash.sd {
+        rows.push((
+            "SD card".to_string(),
+            format!("{} {}", card.oem_id, card.product),
+        ));
+        if let Some(date) = &card.manufacture_date {
+            rows.push(("Manufactured".to_string(), date.clone()));
+        }
+        if let Some(age) = card.age_years {
+            rows.push(("Card age".to_string(), format!("{age:.1} years")));
+        }
+        if let Some(status) = &card.status {
+            if let Some(class) = &status.speed_class {
+                rows.push(("Speed class".to_string(), class.clone()));
+            }
+            if let Some(grade) = &status.uhs_speed_grade {
+                rows.push(("UHS grade".to_string(), grade.clone()));
+            }
+        }
+        if let Some(capacity) = card.capacity_bytes {
+            rows.push((
+                "CSD capacity".to_string(),
+                util::human_bytes(capacity),
+            ));
+        }
+    }
+    if let Some(mmc) = &flash.mmc {
+        if let Some(name) = &mmc.name {
+            rows.push(("eMMC".to_string(), name.clone()));
+        }
+        if let Some(date) = &mmc.manufacture_date {
+            rows.push(("Manufactured".to_string(), date.clone()));
+        }
+        if let Some(percent) = mmc.life_used_percent {
+            rows.push(("Life used".to_string(), format!("about {percent}%")));
+        }
+        if let Some(eol) = &mmc.pre_eol {
+            rows.push(("Pre-EOL".to_string(), eol.clone()));
+        }
+    }
+    if let Some(bridge) = &flash.usb {
+        rows.push((
+            "USB bridge".to_string(),
+            format!(
+                "{}:{} {}",
+                bridge.vid,
+                bridge.pid,
+                bridge.product.as_deref().unwrap_or("unknown")
+            ),
+        ));
+    }
+    if let Some(used) = flash.smart.nvme_percentage_used {
+        rows.push(("Endurance used".to_string(), format!("{used}%")));
+    }
+    if let Some(errors) = flash.smart.nvme_media_errors {
+        rows.push(("Media errors".to_string(), errors.to_string()));
+    }
+    rows
+}
+
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(RichText::new(format!(" {text} ")).small().strong().color(color));
 }
@@ -5755,5 +5762,129 @@ fn evidence_stamp() -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sectorscope_core::flash::{MmcInfo, SdCardInfo, SdStatus, UsbBridge};
+
+    fn target() -> TargetInfo {
+        TargetInfo {
+            path: PathBuf::from("/dev/mmcblk0"),
+            name: "mmcblk0".to_string(),
+            kind: TargetKind::Disk,
+            size_bytes: 8_000_000_000,
+            logical_sector_size: 512,
+            physical_sector_size: None,
+            model: None,
+            vendor: None,
+            serial: None,
+            firmware: None,
+            transport: Some("mmc".to_string()),
+            removable: false,
+            rotational: Some(false),
+            read_only: false,
+            filesystem: None,
+            label: None,
+            uuid: None,
+            mountpoints: Vec::new(),
+            parent: None,
+            partition_table: None,
+            partuuid: None,
+            sysfs: None,
+        }
+    }
+
+    fn flash(sd: Option<SdCardInfo>, mmc: Option<MmcInfo>) -> FlashHealth {
+        FlashHealth {
+            schema: 1,
+            tool_version: "test".to_string(),
+            generated_at: "2026-11-29T00:00:00Z".to_string(),
+            target: target(),
+            block_device: "mmcblk0".to_string(),
+            transport: "SD/MMC".to_string(),
+            is_flash: true,
+            capacity_bytes: 8_000_000_000,
+            sd,
+            mmc,
+            usb: Some(UsbBridge {
+                vid: "0bda".to_string(),
+                pid: "0129".to_string(),
+                manufacturer: Some("Generic".to_string()),
+                product: Some("USB2.0-CRW".to_string()),
+                serial: None,
+                speed_mbps: Some(480),
+            }),
+            smart: SmartInfo::default(),
+            health: HealthAssessment {
+                grade: HealthGrade::Aging,
+                score: Some(80),
+                summary: "Old flash".to_string(),
+                reasons: Vec::new(),
+                usage_age_days: None,
+                calendar_age_note: String::new(),
+                media_kind: "SD card (SE08G)".to_string(),
+            },
+            notes: Vec::new(),
+        }
+    }
+
+    fn row<'a>(rows: &'a [(String, String)], label: &str) -> Option<&'a str> {
+        rows.iter()
+            .find(|(key, _)| key == label)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn synthetic_sd_card_renders_identity_age_and_speed_rows() {
+        let card = SdCardInfo {
+            cid: "02544d534530384780123456780146aa".to_string(),
+            csd: None,
+            manufacturer_id: 0x02,
+            oem_id: "TM".to_string(),
+            product: "SE08G".to_string(),
+            serial: 0x1234_5678,
+            manufacture_year: Some(2014),
+            manufacture_month: Some(9),
+            manufacture_date: Some("2014-09".to_string()),
+            age_years: Some(12.2),
+            csd_structure: Some(1),
+            capacity_bytes: Some(7_751_073_792),
+            read_block_bytes: Some(512),
+            write_protected: Some(false),
+            status: Some(SdStatus {
+                speed_class: Some("Class 10".to_string()),
+                uhs_speed_grade: Some("U1 (10 MB/s)".to_string()),
+                video_speed_class: None,
+                allocation_unit_bytes: Some(8 * 1024 * 1024),
+                discard_supported: Some(false),
+            }),
+        };
+        let rows = flash_detail_rows(&flash(Some(card), None));
+        assert_eq!(row(&rows, "SD card"), Some("TM SE08G"));
+        assert_eq!(row(&rows, "Manufactured"), Some("2014-09"));
+        assert_eq!(row(&rows, "Card age"), Some("12.2 years"));
+        assert_eq!(row(&rows, "Speed class"), Some("Class 10"));
+        assert_eq!(row(&rows, "UHS grade"), Some("U1 (10 MB/s)"));
+        assert_eq!(row(&rows, "CSD capacity"), Some("7.75 GB"));
+        assert_eq!(row(&rows, "USB bridge"), Some("0bda:0129 USB2.0-CRW"));
+    }
+
+    #[test]
+    fn synthetic_emmc_card_renders_lifetime_and_pre_eol_rows() {
+        let mmc = MmcInfo {
+            name: Some("MMC04G".to_string()),
+            manufacture_date: Some("2020-06".to_string()),
+            life_used_percent: Some(85),
+            pre_eol: Some("warning (80% of reserved blocks used)".to_string()),
+            ..Default::default()
+        };
+        let rows = flash_detail_rows(&flash(None, Some(mmc)));
+        assert_eq!(row(&rows, "eMMC"), Some("MMC04G"));
+        assert_eq!(row(&rows, "Manufactured"), Some("2020-06"));
+        assert_eq!(row(&rows, "Life used"), Some("about 85%"));
+        assert!(row(&rows, "Pre-EOL").unwrap().contains("80%"));
+    }
 }
 
