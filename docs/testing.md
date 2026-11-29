@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (87 tests, all passing):
+Current coverage (90 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -29,6 +29,7 @@ Current coverage (87 tests, all passing):
 | exFAT salvage | boot geometry, entry sets and UTF-16 names, `NoFatChain` contiguous files, FAT-chained fragments, deleted entries, bitmap-based lost chains, export + verify |
 | ext4 salvage | ext2/ext3/ext4 naming from feature flags, extent trees, sparse holes, legacy block maps, directory walk, unlinked-inode preview with block-bitmap states, export + verify |
 | NTFS salvage | boot geometry and record-size calculation, fixup validation, runlist decoding with sparse holes and signed deltas, directory index walk, deleted-record preview with `$Bitmap` states, export + verify |
+| Re-link | dry run writes nothing, apply re-links a deleted FAT entry, read-back verification, exact backup/confirmation gates, undo restores the image byte-for-byte, an unverified export is refused |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
@@ -262,7 +263,41 @@ Verify that:
 - **Recovery → Load thumbnails** shows recovered JPEG/PNG/GIF copies and skips
   undecodable files.
 
-## 11. Manual GUI check (X11)
+## 11. In-place re-link rehearsal
+
+FAT media can be rehearsed entirely with files:
+
+```sh
+R=/tmp/relinktest; rm -rf "$R"; mkdir -p "$R"
+head -c 600 /dev/urandom > "$R/hello.bin"
+head -c 100 /dev/urandom > "$R/gone.bin"
+mformat -C -i "$R/fat.img" -t 128 -h 4 -n 32 -v RELINK -c 1 ::
+mcopy -i "$R/fat.img" "$R/hello.bin" ::HELLO.TXT
+mcopy -i "$R/fat.img" "$R/gone.bin" ::GONE.BIN
+mdel -i "$R/fat.img" ::GONE.BIN
+cp "$R/fat.img" "$R/fat.orig"
+sectorscope-cli salvage "$R/fat.img" --dest "$R/out" --export
+
+# dry run: must not change a byte
+sectorscope-cli relink "$R/fat.img" --manifest "$R/out/sectorscope-fat-manifest.json"
+cmp "$R/fat.img" "$R/fat.orig"
+
+# apply behind every gate
+sectorscope-cli relink "$R/fat.img" --manifest "$R/out/sectorscope-fat-manifest.json" \
+    --apply --i-have-a-backup --confirm "REPAIR $R/fat.img"
+mdir -i "$R/fat.img" ::            # the deleted file is back as an 8.3 name
+mcopy -i "$R/fat.img" ::_ONE.BIN "$R/recovered.bin"
+cmp "$R/gone.bin" "$R/recovered.bin"
+
+# undo restores the original image exactly
+sectorscope-cli undo "$R/fat.img" --journal "$R/out/sectorscope-relink-journal.json"
+cmp "$R/fat.img" "$R/fat.orig"
+```
+
+Also verify that `--apply` without `--i-have-a-backup`, or with a wrong
+`--confirm`, is refused and leaves the image unchanged.
+
+## 12. Manual GUI check (X11)
 
 ```sh
 WINIT_UNIX_BACKEND=x11 ./target/debug/sectorscope

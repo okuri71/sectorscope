@@ -17,6 +17,7 @@ use sectorscope_core::image::{self, ImageOptions};
 use sectorscope_core::impact::{self, ImpactOptions, MediaSpan};
 use sectorscope_core::partition;
 use sectorscope_core::progress::{self, Stage};
+use sectorscope_core::relink;
 use sectorscope_core::report;
 use sectorscope_core::safety;
 use sectorscope_core::salvage;
@@ -179,6 +180,36 @@ enum Commands {
         /// Save the full JSON report to this path
         #[arg(long)]
         report: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-link deleted FAT entries in place from a verified export (dry run by default)
+    Relink {
+        target: String,
+        /// Manifest written by `salvage --export`
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Write the changes; without this only the plan is printed
+        #[arg(long)]
+        apply: bool,
+        /// Confirm that an independent copy of everything important exists
+        #[arg(long)]
+        i_have_a_backup: bool,
+        /// Exact confirmation string: `REPAIR <device>`
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Undo journal path (default: next to the manifest)
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore the before-images recorded by a re-link journal
+    Undo {
+        target: String,
+        /// Journal written by `relink --apply`
+        #[arg(long)]
+        journal: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -471,6 +502,28 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             report,
             json,
         } => cmd_verify(&manifest, report, json),
+        Commands::Relink {
+            target,
+            manifest,
+            apply,
+            i_have_a_backup,
+            confirm,
+            journal,
+            json,
+        } => cmd_relink(
+            &target,
+            &manifest,
+            apply,
+            i_have_a_backup,
+            confirm,
+            journal,
+            json,
+        ),
+        Commands::Undo {
+            target,
+            journal,
+            json,
+        } => cmd_undo(&target, &journal, json),
         Commands::Evidence {
             target,
             dest,
@@ -1495,6 +1548,132 @@ fn cmd_verify(manifest: &Path, report_path: Option<PathBuf>, json: bool) -> Resu
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn cmd_relink(
+    target_path: &str,
+    manifest: &Path,
+    apply: bool,
+    backup_ack: bool,
+    confirm: Option<String>,
+    journal: Option<PathBuf>,
+    json: bool,
+) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let prepared = relink::prepare(&target, manifest, journal.as_deref())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let plan = &prepared.plan;
+
+    if json && !apply {
+        println!("{}", serde_json::to_string_pretty(plan)?);
+        return Ok(if plan.entries.is_empty() { 1 } else { 0 });
+    }
+
+    if !json {
+        println!(
+            "Re-link plan{}",
+            if apply { "" } else { " (dry run)" }
+        );
+        println!("  Source:      {}", target.path.display());
+        println!("  Manifest:    {}", manifest.display());
+        println!(
+            "  Filesystem:  {}, {} clusters of {} bytes",
+            plan.filesystem.kind.label(),
+            plan.filesystem.cluster_count,
+            plan.filesystem.cluster_size
+        );
+        println!("  Candidates:  {}", plan.entries.len());
+        if !plan.entries.is_empty() {
+            println!("\n{:<12} {:>10}  {:>8}  {:>10}  {}", "NEW NAME", "SIZE", "CLUSTERS", "SLOT", "STATE");
+            for entry in &plan.entries {
+                let clusters: u64 = entry.runs.iter().map(|run| run.count as u64).sum();
+                println!(
+                    "{:<12} {:>10}  {:>8}  {:>10}  {}",
+                    entry.new_name,
+                    util::human_bytes(entry.size),
+                    clusters,
+                    entry.directory_offset,
+                    entry.state.label()
+                );
+            }
+        }
+        println!(
+            "\n  Writes:      {} ({})",
+            plan.writes.len(),
+            util::human_bytes(plan.writes.iter().map(|write| write.length).sum())
+        );
+        println!("  Journal:     {}", plan.journal_path.display());
+        for blocker in &plan.blockers {
+            println!("blocker: {blocker}");
+        }
+        for warning in &plan.warnings {
+            println!("warning: {warning}");
+        }
+        for note in &plan.notes {
+            println!("note: {note}");
+        }
+    }
+
+    if !apply {
+        if !json {
+            println!("\nDry run: no bytes were written.");
+            println!("Apply only with --apply --i-have-a-backup --confirm \"REPAIR <device>\".");
+        }
+        return Ok(if plan.entries.is_empty() { 1 } else { 0 });
+    }
+
+    let report = relink::apply(
+        &target,
+        &prepared,
+        &relink::ApplyOptions {
+            backup_ack,
+            confirmation: confirm.unwrap_or_default(),
+        },
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("\nRe-link applied");
+        println!("  Files re-linked: {}", report.files_relinked);
+        println!(
+            "  Writes:         {} ({} verified), {}",
+            report.writes,
+            report.verified_writes,
+            util::human_bytes(report.bytes_written)
+        );
+        println!("  Journal:        {}", report.journal_path.display());
+        for note in &report.notes {
+            println!("note: {note}");
+        }
+        println!(
+            "\nUndo with: sectorscope-cli undo {} --journal {}",
+            target.path.display(),
+            report.journal_path.display()
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_undo(target_path: &str, journal: &Path, json: bool) -> Result<i32> {
+    let target = inspect(target_path)?;
+    let report =
+        relink::undo(&target, journal).map_err(|error| anyhow::anyhow!("{error}"))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Undo complete");
+        println!("  Target:    {}", report.target.path.display());
+        println!("  Journal:   {}", report.journal_path.display());
+        println!("  Sectors:   {}", report.sectors);
+        println!("  Restored:  {}", util::human_bytes(report.bytes_written));
+        for note in &report.notes {
+            println!("note: {note}");
+        }
+    }
+    Ok(0)
+}
+
 fn cmd_evidence(
     target_path: &str,
     destination: &Path,

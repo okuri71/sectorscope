@@ -270,6 +270,45 @@ The export writes `live/`, `deleted/` and `lost+found/` plus
 are skipped on a re-run. Exit code `3` means the destination is short and
 nothing was written. See [fat-salvage.md](fat-salvage.md).
 
+### `relink <target> --manifest FILE`
+
+Opt-in in-place repair for deleted FAT12/16/32 entries. It reads the verified
+export plan, not the directory tree, and writes only a new root entry plus the
+FAT chain needed to point at the recovered clusters. The default is a dry run.
+
+```sh
+# dry run: prints names, sizes, clusters, slots and journal path
+sectorscope-cli relink /dev/sdb1 \
+    --manifest /mnt/backup/sdb1/sectorscope-fat-manifest.json
+
+# apply behind every gate
+sectorscope-cli relink /dev/sdb1 \
+    --manifest /mnt/backup/sdb1/sectorscope-fat-manifest.json \
+    --apply --i-have-a-backup --confirm "REPAIR /dev/sdb1"
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--manifest FILE` | Manifest from `salvage --export` (required) |
+| `--apply` | Write the plan; without it nothing is written |
+| `--i-have-a-backup` | Required acknowledgement for `--apply` |
+| `--confirm "REPAIR <device>"` | Required exact confirmation for `--apply` |
+| `--journal FILE` | Journal path (default: next to the manifest) |
+| `--json` | Print the plan or apply report as JSON |
+
+The target must be unmounted, and must be root-opened when it is a block
+device. Image files can be rehearsed without root. See [relink.md](relink.md).
+
+### `undo <target> --journal FILE`
+
+Restore the sector before-images recorded by `relink --apply`. Every journal
+payload is CRC32-checked first; a damaged entry stops the restore.
+
+```sh
+sectorscope-cli undo /dev/sdb1 \
+    --journal /mnt/backup/sdb1/sectorscope-relink-journal.json
+```
+
 ### `scan <target>`
 Read-only sequential surface scan with bad-sector isolation.
 

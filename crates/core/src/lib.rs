@@ -22,6 +22,7 @@ pub mod impact;
 pub mod ntfs;
 pub mod partition;
 pub mod progress;
+pub mod relink;
 pub mod report;
 pub mod safety;
 pub mod salvage;

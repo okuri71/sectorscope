@@ -24,6 +24,7 @@ sectorscope/
 │   │       ├── ext4.rs        # ext2/3/4 inode, extent, block-map and orphan preview
 │   │       ├── ntfs.rs        # NTFS MFT, runlist, index and deleted-record reader
 │   │       ├── salvage.rs     # boot-region detection + shared plan/export dispatch
+│   │       ├── relink.rs      # gated in-place FAT re-link + sector undo journal
 │   │       ├── impact.rs      # bad/slow media ranges → named files
 │   │       ├── partition.rs   # read-only MBR/GPT/extended-chain forensics
 │   │       ├── evidence.rs    # checksummed evidence bundles + README/index
@@ -150,6 +151,21 @@ The fixer never re-scans the damaged volume. It reads the verified manifest and
 works from the exported tree. The source is opened read-only; every byte lands
 in the destination. A manifest written after each file makes an interrupted
 multi-hour export resumable: verified files are skipped on the next run.
+
+## Data flow: in-place re-link (opt-in)
+
+```
+verified manifest + plan            apply (only behind every gate)
+  candidates: ready/partial            capture touched sectors in journal
+  free or intact FAT chain             write root entry + FAT sectors
+  free root slot, 8.3 name             read every write back
+  dry-run byte plan ─────────────►     undo: restore before-images
+```
+
+`relink` never re-scans for names: the file list and runs come from the
+verified export. Reading FAT/root metadata only chooses free slots and checks
+allocation ownership. `undo` reads the journal, verifies each sector CRC32 and
+writes the original bytes back.
 
 ## Data flow: forensics
 

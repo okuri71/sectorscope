@@ -128,6 +128,12 @@ impl TargetInfo {
     pub fn open(&self) -> io::Result<File> {
         Ok(self.open_with_mode(true)?.0)
     }
+
+    /// Open the target read/write. Only the explicitly gated re-link and undo
+    /// paths may use this; everything else opens read-only.
+    pub fn open_rw(&self) -> io::Result<File> {
+        OpenOptions::new().read(true).write(true).open(&self.path)
+    }
 }
 
 pub fn list_targets() -> Result<Vec<TargetInfo>, DeviceError> {

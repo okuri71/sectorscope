@@ -311,6 +311,7 @@ ext4 from the boot region:
 ## Related
 
 - [Image first](image.md) — make the read-only image this salvage stage reads.
+- [In-place re-link](relink.md) — opt-in FAT repair from the verified export, with undo.
 - [Recovery guide](recovery.md) — raw by-filetype carving for non-FAT media.
 - [Safety model](safety.md) — why the source is never written.
 - [CLI reference](cli.md) — full command and flag reference.

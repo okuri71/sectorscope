@@ -14,6 +14,7 @@ supported path and the honest gaps.
 | [Triage](triage.md) | Separating media, transport and filesystem damage; trend history. |
 | [Image first](image.md) | Copy a failing drive once, with a crash-safe map and space preflight. |
 | [Filesystem salvage](fat-salvage.md) | Export-first directory recovery for FAT12/16/32, exFAT, ext2/3/4 and NTFS with verification and resume. |
+| [In-place re-link](relink.md) | Opt-in FAT re-link from the verified export, with a sector journal and byte-exact undo. |
 | [Forensics](forensics.md) | Read-only MBR/GPT inspection and naming the files that own bad sectors. |
 | [Verification & evidence](evidence.md) | Re-check an export, build a checksummed case bundle, preview recovered images. |
 | [Safety model](safety.md) | Read-only guarantees, repair gates, same-disk checks. |
