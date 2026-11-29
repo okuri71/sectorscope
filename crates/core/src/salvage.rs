@@ -14,6 +14,7 @@ use thiserror::Error;
 use crate::device::TargetInfo;
 use crate::ext4;
 use crate::fat::{self, SalvageOptions, SalvagePlan, SalvageSnapshot};
+use crate::hfs;
 use crate::ntfs;
 
 pub use crate::fat::{export, verify_export};
@@ -26,6 +27,8 @@ pub enum SalvageError {
     Ext4(#[from] ext4::Ext4Error),
     #[error(transparent)]
     Ntfs(#[from] ntfs::NtfsError),
+    #[error(transparent)]
+    Hfs(#[from] hfs::HfsError),
 }
 
 impl SalvageError {
@@ -37,6 +40,7 @@ impl SalvageError {
             Self::Fat(fat::FatError::NotFat(message)) => Some(message),
             Self::Ext4(ext4::Ext4Error::NotExt4(message)) => Some(message),
             Self::Ntfs(ntfs::NtfsError::NotNtfs(message)) => Some(message),
+            Self::Hfs(hfs::HfsError::NotHfs(message)) => Some(message),
             _ => None,
         }
     }
@@ -56,6 +60,8 @@ where
         Ok(ntfs::plan(target, options, cancel, &mut on_progress)?)
     } else if ext4::probe(target) {
         Ok(ext4::plan(target, options, cancel, &mut on_progress)?)
+    } else if hfs::probe(target) {
+        Ok(hfs::plan(target, options, cancel, &mut on_progress)?)
     } else {
         Ok(fat::plan(target, options, cancel, on_progress)?)
     }

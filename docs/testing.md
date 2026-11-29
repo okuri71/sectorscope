@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (90 tests, all passing):
+Current coverage (97 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -29,6 +29,7 @@ Current coverage (90 tests, all passing):
 | exFAT salvage | boot geometry, entry sets and UTF-16 names, `NoFatChain` contiguous files, FAT-chained fragments, deleted entries, bitmap-based lost chains, export + verify |
 | ext4 salvage | ext2/ext3/ext4 naming from feature flags, extent trees, sparse holes, legacy block maps, directory walk, unlinked-inode preview with block-bitmap states, export + verify |
 | NTFS salvage | boot geometry and record-size calculation, fixup validation, runlist decoding with sparse holes and signed deltas, directory index walk, deleted-record preview with `$Bitmap` states, export + verify |
+| HFS+ salvage | volume-header geometry and timestamps, non-HFS rejection, catalog key/UTF-16 paths, catalog fork continued through the extent overflow B-tree, deleted stale-node preview with allocation-bitmap states, export + verify |
 | Re-link | FAT: dry run writes nothing, apply re-links a deleted entry, read-back verification, exact backup/confirmation gates, undo restores the image byte-for-byte, an unverified export is refused. exFAT: entry-set checksum, allocation bitmap reuse, full UTF-16 name, apply + byte-exact undo |
 | Flash | SD CID identity/manufacture-date parsing, image targets report no flash telemetry |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
@@ -111,6 +112,12 @@ Verify that:
 - the manifest records `verified: true` for each file,
 - a second export writes zero bytes and skips the verified files,
 - pointing `--dest` at a full filesystem exits `3` and creates no tree.
+
+HFS+ has no portable userspace writer here, so its coverage is the synthetic
+image in `hfs::tests` rather than a recipe. The tests build a volume with a
+live file, a nested file, a deleted stale-node record and a catalog fork that
+continues through the extent overflow file, then assert the plan, the export
+bytes and the read-back verification.
 
 `mformat`, `mcopy`, `mmd` and `mdel` are part of `mtools`.
 

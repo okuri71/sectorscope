@@ -35,13 +35,13 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 26 | Progress bar with percentage **and** expected time to finish | Done | `core/progress.rs` (EWMA rate, ETA, stages, stalled detection); CLI bar + `--json-progress`; GUI progress strip |
 | 27 | State the space needed before exporting/recovering | Done | `core/space.rs` line-by-line estimate, 5% margin, shortfall, FAT32 4 GiB blocker. `image` and `salvage` both enforce an exact preflight with exit 3 before writing |
 | 28 | Work from an image, not the failing drive | Done | `core/image.rs`; `sectorscope-cli image`; crash-safe map, resume, fast skip, rate limit; see `image.md` |
-| 29 | Export the directory structure for reading before fixing | Done (FAT/exFAT/ext/NTFS) | `salvage::plan` dispatches to `core/fat.rs`, `core/ext4.rs` or `core/ntfs.rs`; shared plan/export/verify; `live/`, `deleted/`, `lost+found/`; tree + manifest JSON; see `fat-salvage.md` |
+| 29 | Export the directory structure for reading before fixing | Done (FAT/exFAT/ext/NTFS/HFS+) | `salvage::plan` dispatches to `core/fat.rs`, `core/ext4.rs`, `core/ntfs.rs` or `core/hfs.rs`; shared plan/export/verify; `live/`, `deleted/`, `lost+found/`; tree + manifest JSON; see `fat-salvage.md` |
 | 30 | Fix using the exported data, never the damaged volume | Done (FAT/exFAT re-link) | `core/relink.rs` builds the in-place fix from the verified plan/manifest, never by re-scanning for names |
 | 31 | Recover deleted and orphaned FAT entries | Done | Deleted `0xE5` entries, VFAT LFN, fragmented chains, lost chains, overwritten/partial states |
 | 32 | Crash-safe, resumable export | Done | Per-file `.part` + `fsync` + rename, CRC32 read-back, atomic manifest checkpoints, verified-file skip |
 | 33 | Find text/strings in raw bytes | Done | `hex::find` bounded literal or printable-run search; CLI `hex --find`/`--strings`; GUI finder with jump-to-offset |
 | 34 | Partition-table forensics | Done | `core/partition.rs` MBR + extended EBR chain + GPT primary/backup, CRC32, GUID labels, gaps/overlaps/hidden flags; CLI `partitions`; GUI **Forensics** tab; see `forensics.md` |
-| 35 | Map bad sectors to affected filenames | Done (FAT/exFAT/ext4/NTFS) | `core/impact.rs` joins scan/image-map ranges with salvage-plan cluster runs, per-file hit offsets and `intact`/`slow`/`damaged`/`destroyed`; CLI `impact`; GUI **Forensics** tab |
+| 35 | Map bad sectors to affected filenames | Done (FAT/exFAT/ext4/NTFS/HFS+) | `core/impact.rs` joins scan/image-map ranges with salvage-plan cluster runs, per-file hit offsets and `intact`/`slow`/`damaged`/`destroyed`; CLI `impact`; GUI **Forensics** tab |
 | 36 | Verify an export after writing it | Done | `fat::verify_export` re-hashes destination files against the manifest; CLI `verify`; GUI **Re-verify export**; see `evidence.md` |
 | 37 | Keep the evidence trail together | Done | `core/evidence.rs` copies reports through `.part`+`fsync`+rename into a folder with CRC32 index and README; CLI `evidence`; GUI **Evidence bundle** |
 | 38 | Visual contact sheet of recovered images | Done | GUI **Recovery → Contact sheet** decodes JPEG/PNG/GIF copies into bounded thumbnails (`image` crate) |
@@ -50,6 +50,7 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 41 | NTFS preview and export | Done (preview) | `core/ntfs.rs` parses the boot sector, MFT fixups, `$DATA` runlists and `$INDEX_ROOT`/`$INDEX_ALLOCATION` directories; deleted records are previewed from the MFT with `$Bitmap`-based states; resident and encrypted streams are reported, not guessed |
 | 42 | Re-link in place (FAT/exFAT) + undo | Done | `core/relink.rs`: dry-run plan from the verified manifest, undo journal of every touched sector, root entry + FAT chain (FAT) or entry set + allocation bitmap/FAT links (exFAT), behind unmounted/root/backup/exact-`REPAIR` gates; `sectorscope-cli relink`/`undo`; GUI **Re-link in place** card; see `relink.md` |
 | 43 | Flash-media health (USB/SD wear and age) | Done (best effort) | `core/flash.rs` reads SD CID identity/manufacture date, USB bridge strings, capacity and SMART wear counters when available; CLI `flash`; GUI **Health** tab; missing SMART is reported as a bridge limitation |
+| 44 | HFS+ preview and export | Done (preview) | `core/hfs.rs` parses the volume header, catalog B-tree (UTF-16 names, folder paths), extent overflow B-tree and allocation bitmap; live files export through the shared pipeline, stale-node deleted records preview with bitmap-based states; data forks only, never written |
 
 ## Notes on the honest gaps
 

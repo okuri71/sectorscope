@@ -1979,7 +1979,7 @@ fn cmd_salvage(
             "  Filesystem:  {}, {} {} of {} bytes",
             plan.fat.kind.label(),
             plan.fat.cluster_count,
-            if plan.fat.kind == FatKind::Ext4 {
+            if matches!(plan.fat.kind, FatKind::Ext4 | FatKind::HfsPlus) {
                 "blocks"
             } else {
                 "clusters"

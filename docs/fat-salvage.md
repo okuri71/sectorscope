@@ -12,7 +12,7 @@ plan → space preflight → export → verify → (later) fix from the export
 ```
 
 This page describes the implemented readers: FAT12, FAT16, FAT32, exFAT,
-ext2/3/4 and NTFS. HFS+ comes last and APFS is out of scope for rebuilds.
+ext2/3/4, NTFS and HFS+. APFS is out of scope for rebuilds.
 
 ## Why export first
 
@@ -36,7 +36,7 @@ ext2/3/4 and NTFS. HFS+ comes last and APFS is out of scope for rebuilds.
 | exFAT | Done | Entry sets, `NoFatChain` contiguous files, FAT-chained files, allocation bitmap, deleted entries |
 | ext2/3/4 | Done | Inode tree, extents, sparse holes, legacy block maps; opt-in unlinked-inode preview |
 | NTFS | Done (preview) | MFT records, runlists, directory indexes, deleted-record preview; resident files skipped |
-| HFS+ | Last | After the tractable formats |
+| HFS+ | Done (preview) | Volume header, catalog B-tree, extent overflow, allocation bitmap; live files, stale-node deleted preview; data forks only |
 | APFS | Out of scope | No rebuild; export guidance only |
 
 If the boot sector matches none of those filesystems, the command stops with a
@@ -116,6 +116,34 @@ skipped, not guessed; **encrypted** streams are skipped; **compressed** streams
 are exported as their raw compressed bytes and marked `partial`; and an
 `$ATTRIBUTE_LIST` is reported because extra extents in other MFT records are
 not followed yet.
+
+### HFS+ specifics
+
+HFS+ is B-tree based. The reader starts at the volume header (offset 1024),
+checks the `H+`/`HX` signature, and follows the catalog fork. Catalog keys are
+`(parentID, name)` with UTF-16 names, so the folder tree is rebuilt from the
+parent chain rather than from a recursive directory walk. Each record's
+80-byte fork descriptor holds up to eight extents; when those do not cover the
+declared length, the **extent overflow** B-tree continues the fork keyed by the
+logical block where the next extent starts. That path is exercised by the
+synthetic test image, whose catalog fork deliberately starts with one inline
+extent and continues in the overflow file.
+
+Deleted HFS+ files lose their catalog record, so the preview scans catalog
+nodes that are no longer part of the live leaf chain and keeps file records
+whose CNID is not live. Those records are stale copies, which is why the
+parent path is reported as unknown and the file lands under `deleted/`. The
+allocation bitmap then decides how much survives:
+
+- every block still free → `ready`;
+- some blocks reallocated → `partial`, stopping before the reused block;
+- every block reallocated → `overwritten`, so it is not exported by default.
+
+The deleted scan is bounded: only the first 16,384 catalog nodes are read by
+default, with a warning when the volume has more. Data forks are exported;
+a non-empty resource fork is reported in the entry warning and left alone.
+HFS+ is never written to, and a journaled volume is noted because the journal
+is not replayed.
 
 ## What the plan contains
 

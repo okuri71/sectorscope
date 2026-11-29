@@ -17,6 +17,7 @@ pub mod fat;
 pub mod flash;
 pub mod fs;
 pub mod hex;
+pub mod hfs;
 pub mod history;
 pub mod image;
 pub mod impact;

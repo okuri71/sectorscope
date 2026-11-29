@@ -15,17 +15,16 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 | M5 verify UI + contact sheet + evidence bundle | Done |
 | M6 exFAT, ext4, ext4 orphan preview, NTFS preview/export | Done |
 | M7 in-place re-link + undo | Done — FAT12/16/32, exFAT, CLI and GUI card |
-| M8 flash health / HFS+ / Windows / macOS | **Partial — USB/SD flash health done; HFS+ and platform backends remain** |
+| M8 flash health / HFS+ / Windows / macOS | **Partial — USB/SD flash health and HFS+ preview done; platform backends and flash refinement remain** |
 
 Latest commit:
 
-- `M7: in-place FAT/exFAT re-link with undo` (tag `m7`; `m7a` remains on the
-  earlier FAT-only slice). The same tree also contains the first M8 slice:
-  `core/flash.rs`, CLI `flash`, and the Health-tab flash fields.
+- `M8: HFS+ catalog preview and export` (tag `m8a`): the read-only HFS+ reader
+  in `core/hfs.rs`, dispatcher wiring, synthetic tests and docs.
 
-Earlier: `017ee67` M6 NTFS (tag `m6b`), `b5260d9` ext4 orphan preview,
-`6a9961c` exFAT + ext4, `42759ef` M7 FAT (tag `m7a`). Working tree is clean.
-**93 core tests pass.**
+Earlier: `370d8f5` M7 re-link (tag `m7`; `m7a` is the earlier FAT-only slice),
+`017ee67` M6 NTFS (tag `m6b`), `b5260d9` ext4 orphan preview, `6a9961c`
+exFAT + ext4, `42759ef` M7 FAT. **97 core tests pass.**
 
 ## Read these first
 
@@ -39,13 +38,13 @@ Earlier: `017ee67` M6 NTFS (tag `m6b`), `b5260d9` ext4 orphan preview,
 - `crates/core/src/flash.rs` — sysfs/SD CID/USB identity and flash health.
 - `crates/core/src/fat.rs` — `SalvagePlan`/`FatEntry`/`FatInfo`, export/verify.
 - `crates/core/src/safety.rs` — repair gates.
-- `crates/core/src/ext4.rs`, `crates/core/src/ntfs.rs` — other readers.
+- `crates/core/src/ext4.rs`, `crates/core/src/ntfs.rs`, `crates/core/src/hfs.rs` — other readers.
 
 ## Verify the current state
 
 ```sh
 cd sectorscope
-cargo test -p sectorscope-core          # 93 passed
+cargo test -p sectorscope-core          # 97 passed
 cargo check --workspace                 # GUI included
 cargo build -p sectorscope-cli
 ./target/debug/sectorscope-cli selftest
@@ -91,16 +90,27 @@ because writing a real exFAT volume needs mounting.
 - **Refusals:** exFAT fragmented bitmap, allocated clusters on `partial`
   entries, no free root set, unverified export, any failed safety gate.
 
+## What the HFS+ preview does
+
+- Reads the volume header at offset 1024 (`H+`/`HX`), allocation block size,
+  total/free blocks, file and folder counts, timestamps and the journal flag.
+- Walks the catalog B-tree leaf chain, rebuilding folder paths from the
+  `(parentID, name)` keys and decoding UTF-16 names.
+- Resolves fork extents through the extent overflow B-tree when the eight
+  inline descriptors do not cover the declared length; the synthetic test
+  exercises this deliberately.
+- Previews deleted files from catalog nodes outside the live leaf chain and
+  uses the allocation bitmap to mark them `ready`, `partial` or `overwritten`
+  (`partial` stops before the first reallocated block).
+- Exports data forks through the shared pipeline; resource forks are reported,
+  not exported. HFS+ is never written to, and the journal is not replayed.
+
 ## Remaining M8 work
 
-1. **HFS+ catalog preview (no rebuild).** Read the volume header, catalog
-   B-tree and extent overflow records; list live/deleted names and extents;
-   export live files and deleted extents only when intact; never write HFS+.
-   Add a synthetic image test and update requirement 10.
-2. **Platform backends.** Windows/macOS device enumeration and raw-read paths
+1. **Platform backends.** Windows/macOS device enumeration and raw-read paths
    are still Linux-only. Keep Linux-first documentation; do not claim builds
    that cannot be tested here. See `docs/platforms.md`.
-3. **Flash health refinement.** SD CSD speed/class fields, eMMC `life_time`
+2. **Flash health refinement.** SD CSD speed/class fields, eMMC `life_time`
    estimates when sysfs exposes them, and better USB-bridge identification.
    The current module deliberately reports missing telemetry as a limitation.
 
@@ -129,7 +139,9 @@ because writing a real exFAT volume needs mounting.
 
 ## Definition of done for the next session
 
-- `cargo test -p sectorscope-core` green (currently 93).
+- `cargo test -p sectorscope-core` green (currently 97).
 - `cargo check --workspace` green.
-- HFS+ preview demonstrated on a synthetic image, with export + verify.
+- HFS+ preview, export and verify demonstrated on the synthetic image.
 - Docs and this file updated; commit and tag only when the slice is complete.
+- Remaining M8 acceptance: Windows/macOS backends (cannot be built or tested
+  in this environment) and the flash CSD/eMMC refinements.

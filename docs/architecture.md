@@ -24,6 +24,7 @@ sectorscope/
 │   │       ├── flash.rs       # USB/SD identity, SD CID age, bridge-passed wear
 │   │       ├── ext4.rs        # ext2/3/4 inode, extent, block-map and orphan preview
 │   │       ├── ntfs.rs        # NTFS MFT, runlist, index and deleted-record reader
+│   │       ├── hfs.rs         # HFS+ volume header, catalog/extent B-trees, bitmap preview
 │   │       ├── salvage.rs     # boot-region detection + shared plan/export dispatch
 │   │       ├── relink.rs      # gated in-place FAT/exFAT re-link + sector undo journal
 │   │       ├── impact.rs      # bad/slow media ranges → named files
