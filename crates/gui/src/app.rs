@@ -5262,16 +5262,6 @@ impl SectorScopeApp {
                 fs_info.fstype.as_deref().unwrap_or("unknown"),
                 yes_no(view.mounted)
             ));
-            if view.mounted {
-                ui.label(
-                    RichText::new(
-                        "Unmount the filesystem before running any check. Mounted filesystems can \
-                         change under fsck and produce false results.",
-                    )
-                    .color(RED),
-                );
-            }
-
             let plan = view.plan;
             match plan {
                 Some(plan) => {
@@ -5283,17 +5273,11 @@ impl SectorScopeApp {
                             ui.ctx().copy_text(plan.command_preview.clone());
                         }
                     });
-                    if !plan.available {
-                        ui.label(
-                            RichText::new(format!(
-                                "Tool missing: install {}",
-                                plan.install_hint.as_deref().unwrap_or("the required fsck tool")
-                            ))
-                            .color(ORANGE),
-                        );
-                    }
                     if let Some(warning) = &plan.warning {
                         ui.label(RichText::new(warning.clone()).color(YELLOW));
+                    }
+                    for blocker in &view.blockers {
+                        ui.label(RichText::new(blocker.clone()).color(ORANGE));
                     }
                     ui.add_space(4.0);
                     if self.check.use_repair {
@@ -5487,6 +5471,7 @@ struct CheckView<'a> {
     plan: Option<&'a fs::CheckPlan>,
     can_run: bool,
     can_repair: bool,
+    blockers: Vec<String>,
 }
 
 fn check_view<'a>(
@@ -5502,16 +5487,42 @@ fn check_view<'a>(
     } else {
         fs_info.check.as_ref()
     };
-    let ready = plan.map(|plan| plan.available).unwrap_or(false) && !fs_info.mounted && !running;
+    let mut blockers = Vec::new();
+    match plan {
+        None => blockers
+            .push("No automated check/repair plan exists for this filesystem.".to_string()),
+        Some(plan) => {
+            if !plan.available {
+                blockers.push(format!(
+                    "Install {} first.",
+                    plan.install_hint.as_deref().unwrap_or("the required tool")
+                ));
+            }
+            if fs_info.mounted {
+                blockers.push("Unmount the filesystem first.".to_string());
+            }
+            if running {
+                blockers.push("A check is already running.".to_string());
+            }
+            if repair {
+                if plan.read_only {
+                    blockers.push("This filesystem only has a read-only plan.".to_string());
+                }
+                if !acknowledge_backup {
+                    blockers.push("Acknowledge that you have a backup.".to_string());
+                }
+                if confirmation.trim() != expected {
+                    blockers.push(format!("Type {expected} exactly to confirm."));
+                }
+            }
+        }
+    }
     CheckView {
         mounted: fs_info.mounted,
         plan,
-        can_run: !repair && ready && plan.map(|plan| plan.read_only).unwrap_or(false),
-        can_repair: repair
-            && ready
-            && plan.map(|plan| !plan.read_only).unwrap_or(false)
-            && acknowledge_backup
-            && confirmation.trim() == expected,
+        can_run: !repair && blockers.is_empty(),
+        can_repair: repair && blockers.is_empty(),
+        blockers,
     }
 }
 
@@ -5975,6 +5986,11 @@ mod tests {
 
         let pending = check_view(&fs, true, false, false, "", "REPAIR C:");
         assert!(!pending.can_repair);
+        assert!(pending.blockers.iter().any(|b| b.contains("backup")));
+        assert!(pending
+            .blockers
+            .iter()
+            .any(|b| b.contains("Type REPAIR C:")));
         let confirmed = check_view(
             &fs,
             true,
@@ -5984,6 +6000,7 @@ mod tests {
             "REPAIR C:",
         );
         assert!(confirmed.can_repair);
+        assert!(confirmed.blockers.is_empty());
     }
 
     #[test]
@@ -5997,6 +6014,7 @@ mod tests {
         let check = check_view(&fs, false, false, false, "", "REPAIR C:");
         assert!(check.mounted);
         assert!(!check.can_run);
+        assert!(check.blockers.iter().any(|b| b.contains("Unmount")));
         let repair = check_view(
             &fs,
             true,
@@ -6025,6 +6043,10 @@ mod tests {
 
         let running = check_view(&fs, false, true, false, "", "REPAIR /dev/rdisk2s1");
         assert!(!running.can_run);
+        assert!(running
+            .blockers
+            .iter()
+            .any(|b| b.contains("already running")));
     }
 }
 

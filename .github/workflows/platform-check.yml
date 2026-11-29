@@ -1,0 +1,15 @@
+name: platform-check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-check:
+    name: Windows compile check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check workspace and test targets
+        run: cargo check --workspace --all-targets

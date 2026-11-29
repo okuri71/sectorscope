@@ -2473,9 +2473,8 @@ fn cmd_check(
         if json {
             println!("{}", serde_json::to_string_pretty(&fs_info)?);
         } else {
-            println!("\nDry-run only. Add --run to execute the read-only check.");
-            if repair {
-                println!("For repair: --run --repair --i-have-a-backup --confirm 'REPAIR {}'", target.path.display());
+            for line in check_dry_run_lines(&fs_info, repair, &target.path) {
+                println!("{line}");
             }
         }
         return Ok(0);
@@ -2819,6 +2818,36 @@ fn print_smart(info: &SmartInfo, health: Option<&HealthAssessment>) {
     for note in &info.notes {
         println!("  Note:            {note}");
     }
+}
+
+/// Lines printed by `check` without `--run`. Pure so the platform plan
+/// previews can be asserted without a device or a subprocess.
+fn check_dry_run_lines(info: &fs::FsInfo, repair: bool, target: &Path) -> Vec<String> {
+    let plan = if repair {
+        info.repair.as_ref()
+    } else {
+        info.check.as_ref()
+    };
+    let mut lines = Vec::new();
+    match plan {
+        Some(plan) => {
+            lines.push(format!("Planned command: {}", plan.command_preview));
+            if plan.needs_root {
+                lines.push("Needs root/administrator privileges.".to_string());
+            }
+        }
+        None => lines.push(
+            "No automated check/repair plan exists for this filesystem.".to_string(),
+        ),
+    }
+    lines.push("Dry-run only. Add --run to execute.".to_string());
+    if repair {
+        lines.push(format!(
+            "For repair: --run --repair --i-have-a-backup --confirm 'REPAIR {}'",
+            target.display()
+        ));
+    }
+    lines
 }
 
 fn print_fs(info: &fs::FsInfo) {
@@ -3237,5 +3266,63 @@ impl Progress {
             eprintln!();
         }
         self.stage = Stage::Idle;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(preview: &str, read_only: bool) -> fs::CheckPlan {
+        fs::CheckPlan {
+            tool: Some(PathBuf::from(preview.split_whitespace().next().unwrap())),
+            args: Vec::new(),
+            read_only,
+            available: true,
+            needs_root: true,
+            command_preview: preview.to_string(),
+            install_hint: None,
+            warning: None,
+            notes: Vec::new(),
+        }
+    }
+
+    fn info(check: fs::CheckPlan, repair: fs::CheckPlan) -> fs::FsInfo {
+        fs::FsInfo {
+            fstype: Some("ntfs".to_string()),
+            label: None,
+            uuid: None,
+            mountpoints: vec!["C:\\".to_string()],
+            mounted: false,
+            mounted_read_write: false,
+            check: Some(check),
+            repair: Some(repair),
+            metadata: fs::FsMetadata::default(),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dry_run_previews_platform_plans_without_running_anything() {
+        let windows = info(
+            plan("chkdsk.exe C:", true),
+            plan("chkdsk.exe C: /f", false),
+        );
+        let lines = check_dry_run_lines(&windows, false, Path::new("C:"));
+        assert_eq!(lines[0], "Planned command: chkdsk.exe C:");
+        assert!(lines
+            .iter()
+            .any(|line| line == "Dry-run only. Add --run to execute."));
+        assert!(!lines.iter().any(|line| line.contains("--repair")));
+
+        let macos = info(
+            plan("fsck_hfs -n /dev/disk2s1", true),
+            plan("fsck_hfs -f -y /dev/disk2s1", false),
+        );
+        let lines = check_dry_run_lines(&macos, true, Path::new("/dev/rdisk2s1"));
+        assert_eq!(lines[0], "Planned command: fsck_hfs -f -y /dev/disk2s1");
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("REPAIR /dev/rdisk2s1")));
     }
 }

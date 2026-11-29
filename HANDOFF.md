@@ -7,7 +7,7 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 | Milestone | State |
 | --- | --- |
-| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7`, `m8a`, `m8b`, `m8c`, `m8d`, `m8e` |
+| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7`, `m8a`, `m8b`, `m8c`, `m8d`, `m8e`, `m8f` |
 | M1 triage + history | Done |
 | M2 image-first acquisition | Done |
 | M3 FAT12/16/32 salvage + space gate + export/verify | Done |
@@ -19,11 +19,16 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- `a30f5a2` M8: Windows elevation probe, GUI check-plan tests and platform-check docs
-  (tag `m8e`): a cached PowerShell administrator probe behind `is_root`,
-  headless tests for mounted/unmounted `chkdsk`/`fsck_hfs` button gates, and
-  `docs/platform-checks.md` covering every platform plan and gate.
-  **113 core tests + 5 GUI tests pass.**
+- M8: named check blockers, CLI dry-run test and Windows CI (tag `m8f`): the
+  Check tab now names every failing gate instead of only disabling the button,
+  `check` dry-run line formatting is pure and tested for `chkdsk`/`fsck_hfs`,
+  and a `windows-latest` job compiles the workspace including test targets.
+  **113 core + 5 GUI + 1 CLI tests pass.**
+
+Earlier: `a30f5a2` M8: Windows elevation probe, GUI check-plan tests and
+platform-check docs (tag `m8e`): a cached PowerShell administrator probe behind
+`is_root`, headless tests for mounted/unmounted `chkdsk`/`fsck_hfs` button
+gates, and `docs/platform-checks.md` covering every platform plan and gate.
 
 Earlier: `548b26d` M8: platform SMART/check planning and headless GUI flash tests
   (tag `m8d`): `smartctl` path normalization for macOS raw disks, `chkdsk` and
@@ -63,6 +68,8 @@ Earlier: `a8cc344` M8 flash telemetry + platform scaffolds (tag `m8b`),
 cd sectorscope
 cargo test -p sectorscope-core          # 113 passed
 cargo test -p sectorscope-gui           # 5 tests (flash rows + check gates), no display
+cargo test -p sectorscope-cli           # 1 dry-run plan preview test
+cargo check --workspace --all-targets   # compiles tests too
 cargo check --workspace                 # GUI included
 cargo build -p sectorscope-cli
 ./target/debug/sectorscope-cli selftest
@@ -161,6 +168,8 @@ because writing a real exFAT volume needs mounting.
   APFS returns no plan and stays guidance-only.
 - Windows elevation: `util::is_root()` runs one cached PowerShell principal
   query. macOS uses the real uid as before.
+- `.github/workflows/platform-check.yml` compiles the workspace with
+  `--all-targets` on `windows-latest`. The workflow has not run here.
 
 All parsers and planners have unit tests that run on Linux. **No Windows or
 macOS build or run has been performed here**; commands, raw reads, elevation
@@ -185,10 +194,11 @@ and a decimal-only sysfs serial override; both are fixed and covered by tests.
 1. **eMMC hardware.** Still no eMMC device, so `life_time`/`pre_eol_info` are
    fixture-tested only (the sysfs directory read is now tested end to end).
    Validate on an eMMC 5.0+ host before calling those fields confirmed.
-2. **Windows/macOS.** Compile and exercise the scaffolds on those hosts,
-   including `chkdsk`/`fsck` execution, the PowerShell elevation probe and GUI
-   support per platform. The probe's output parser is tested; its Windows
-   execution is not.
+2. **Windows/macOS.** The Windows CI job now guards compilation, but the
+   scaffolds still need runtime exercise on those hosts, including
+   `chkdsk`/`fsck` execution, the PowerShell elevation probe and GUI support
+   per platform. The probe's output parser is tested; its Windows execution is
+   not.
 
 ## Important register layouts (for the next session)
 
@@ -229,6 +239,8 @@ and a decimal-only sysfs serial override; both are fixed and covered by tests.
 
 - `cargo test -p sectorscope-core` green (currently 113).
 - `cargo test -p sectorscope-gui` green (5 tests).
+- `cargo test -p sectorscope-cli` green (1 test).
+- `cargo check --workspace --all-targets` green.
 - `cargo check --workspace` green.
 - HFS+ preview, export and verify demonstrated on the synthetic image.
 - Flash CSD/SSR/eMMC/USB parsing covered by tests; platform parsers covered.

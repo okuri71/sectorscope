@@ -114,9 +114,14 @@ sectorscope-cli check /dev/sdb1 --repair --confirm "REPAIR /dev/sdb1" --i-have-a
 ```
 
 The GUI **Check / repair** tab shows the same command, whether the tool is
-installed, the mounted state, and the disabled button until every gate is met.
-The platform planner and the button-enable logic are covered by headless unit
-tests with synthetic mounted/unmounted Windows and macOS plans.
+installed, the mounted state, and the exact gate that is blocking a run. The
+platform planner, the button-enable logic and these blockers are covered by
+headless unit tests with synthetic mounted/unmounted Windows and macOS plans.
+
+`check_dry_run_lines` is pure and unit-tested, so `check` without `--run` is
+proven to print the planned `chkdsk`/`fsck_hfs` command and repair hint without
+starting a process. `.github/workflows/platform-check.yml` compiles the whole
+workspace, including test targets, on `windows-latest`.
 
 ## Exit codes and interpretation
 
