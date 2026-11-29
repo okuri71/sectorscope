@@ -19,9 +19,8 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- `c8f29aa` M8: refine flash telemetry and add platform scaffolds (tag
-  `m8b`): SD
-  CSD/SSR parsing (capacity, speed class, UHS, AU size), eMMC
+- `a8cc344` M8: refine flash telemetry and add platform scaffolds (tag
+  `m8b`): SD CSD/SSR parsing (capacity, speed class, UHS, AU size), eMMC
   `life_time`/`pre_eol_info` grading, USB bridge VID/PID/speed, and
   Windows/macOS enumeration with parsers that run on Linux. **104 core tests
   pass.**
