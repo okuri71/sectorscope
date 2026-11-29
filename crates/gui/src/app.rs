@@ -4243,7 +4243,7 @@ impl SectorScopeApp {
             .show(ui, |ui| {
         card(ui, "Filesystem salvage (export-first)", |ui| {
             ui.label(
-                "Reads a FAT12/16/32, exFAT or ext2/3/4 filesystem, maps recoverable files, states how \
+                "Reads a FAT12/16/32, exFAT, ext2/3/4 or NTFS filesystem, maps recoverable files, states how \
                  much space the export needs, then writes a verified copy into a separate \
                  destination. The source is never modified.",
             );
@@ -4260,7 +4260,7 @@ impl SectorScopeApp {
                 ui.checkbox(&mut self.salvage.lost_chains, "Export orphaned chains");
                 ui.checkbox(
                     &mut self.salvage.orphan_inodes,
-                    "Preview unlinked inodes (ext2/3/4)",
+                    "Preview unlinked inodes / MFT records",
                 );
                 ui.checkbox(
                     &mut self.salvage.include_overwritten,

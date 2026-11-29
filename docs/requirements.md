@@ -35,18 +35,19 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 26 | Progress bar with percentage **and** expected time to finish | Done | `core/progress.rs` (EWMA rate, ETA, stages, stalled detection); CLI bar + `--json-progress`; GUI progress strip |
 | 27 | State the space needed before exporting/recovering | Done | `core/space.rs` line-by-line estimate, 5% margin, shortfall, FAT32 4 GiB blocker. `image` and `salvage` both enforce an exact preflight with exit 3 before writing |
 | 28 | Work from an image, not the failing drive | Done | `core/image.rs`; `sectorscope-cli image`; crash-safe map, resume, fast skip, rate limit; see `image.md` |
-| 29 | Export the directory structure for reading before fixing | Done (FAT/exFAT/ext) | `salvage::plan` dispatches to `core/fat.rs` or `core/ext4.rs`; shared plan/export/verify; `live/`, `deleted/`, `lost+found/`; tree + manifest JSON; see `fat-salvage.md` |
+| 29 | Export the directory structure for reading before fixing | Done (FAT/exFAT/ext/NTFS) | `salvage::plan` dispatches to `core/fat.rs`, `core/ext4.rs` or `core/ntfs.rs`; shared plan/export/verify; `live/`, `deleted/`, `lost+found/`; tree + manifest JSON; see `fat-salvage.md` |
 | 30 | Fix using the exported data, never the damaged volume | Done (plan/export) | `fat::export` reads only the verified plan; the fix-from-export step is the next milestone |
 | 31 | Recover deleted and orphaned FAT entries | Done | Deleted `0xE5` entries, VFAT LFN, fragmented chains, lost chains, overwritten/partial states |
 | 32 | Crash-safe, resumable export | Done | Per-file `.part` + `fsync` + rename, CRC32 read-back, atomic manifest checkpoints, verified-file skip |
 | 33 | Find text/strings in raw bytes | Done | `hex::find` bounded literal or printable-run search; CLI `hex --find`/`--strings`; GUI finder with jump-to-offset |
 | 34 | Partition-table forensics | Done | `core/partition.rs` MBR + extended EBR chain + GPT primary/backup, CRC32, GUID labels, gaps/overlaps/hidden flags; CLI `partitions`; GUI **Forensics** tab; see `forensics.md` |
-| 35 | Map bad sectors to affected filenames | Done (FAT/exFAT/ext4) | `core/impact.rs` joins scan/image-map ranges with salvage-plan cluster runs, per-file hit offsets and `intact`/`slow`/`damaged`/`destroyed`; CLI `impact`; GUI **Forensics** tab |
+| 35 | Map bad sectors to affected filenames | Done (FAT/exFAT/ext4/NTFS) | `core/impact.rs` joins scan/image-map ranges with salvage-plan cluster runs, per-file hit offsets and `intact`/`slow`/`damaged`/`destroyed`; CLI `impact`; GUI **Forensics** tab |
 | 36 | Verify an export after writing it | Done | `fat::verify_export` re-hashes destination files against the manifest; CLI `verify`; GUI **Re-verify export**; see `evidence.md` |
 | 37 | Keep the evidence trail together | Done | `core/evidence.rs` copies reports through `.part`+`fsync`+rename into a folder with CRC32 index and README; CLI `evidence`; GUI **Evidence bundle** |
 | 38 | Visual contact sheet of recovered images | Done | GUI **Recovery → Contact sheet** decodes JPEG/PNG/GIF copies into bounded thumbnails (`image` crate) |
 | 39 | exFAT directory salvage | Done | `core/fat.rs` parses exFAT boot geometry, entry sets, UTF-16 names, `NoFatChain` and FAT-chained files, deleted entries and the allocation bitmap; same plan/export/verify/impact pipeline |
 | 40 | ext2/3/4 directory salvage | Done (live + orphan preview) | `core/ext4.rs` reads the superblock, group descriptors and inode table, converts extent trees and legacy block maps to block runs, preserves sparse holes and unwritten extents, and previews unlinked inodes with block-bitmap states; `core/salvage.rs` detects the format; same export/verify/impact pipeline |
+| 41 | NTFS preview and export | Done (preview) | `core/ntfs.rs` parses the boot sector, MFT fixups, `$DATA` runlists and `$INDEX_ROOT`/`$INDEX_ALLOCATION` directories; deleted records are previewed from the MFT with `$Bitmap`-based states; resident and encrypted streams are reported, not guessed |
 
 ## Notes on the honest gaps
 

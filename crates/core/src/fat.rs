@@ -70,6 +70,7 @@ pub enum FatKind {
     Fat32,
     Exfat,
     Ext4,
+    Ntfs,
 }
 
 impl FatKind {
@@ -80,6 +81,7 @@ impl FatKind {
             Self::Fat32 => "FAT32",
             Self::Exfat => "exFAT",
             Self::Ext4 => "ext4",
+            Self::Ntfs => "NTFS",
         }
     }
 }
@@ -110,8 +112,8 @@ pub struct FatInfo {
 
 impl FatInfo {
     pub fn cluster_offset(&self, cluster: u32) -> Option<u64> {
-        if self.kind == FatKind::Ext4 {
-            // ext4 plans use absolute block numbers as their "clusters".
+        if matches!(self.kind, FatKind::Ext4 | FatKind::Ntfs) {
+            // ext4 blocks and NTFS clusters are absolute volume indices.
             if cluster >= self.cluster_count {
                 return None;
             }
@@ -615,7 +617,7 @@ impl FatKind {
                 count.min(u32::MAX as u64) as u32
             }
             Self::Fat16 => (fat_bytes / 2).min(u32::MAX as u64) as u32,
-            Self::Fat32 | Self::Exfat | Self::Ext4 => {
+            Self::Fat32 | Self::Exfat | Self::Ext4 | Self::Ntfs => {
                 (fat_bytes / 4).min(u32::MAX as u64) as u32
             }
         }
@@ -850,7 +852,7 @@ impl Volume {
                     self.fat[index + 3],
                 ])
             }
-            FatKind::Ext4 => 0,
+            FatKind::Ext4 | FatKind::Ntfs => 0,
         }
     }
 
@@ -860,7 +862,7 @@ impl Volume {
             FatKind::Fat16 => value >= 0xFFF8,
             FatKind::Fat32 => value >= 0x0FFF_FFF8,
             FatKind::Exfat => value >= 0xFFFF_FFF8,
-            FatKind::Ext4 => true,
+            FatKind::Ext4 | FatKind::Ntfs => true,
         }
     }
 
@@ -870,7 +872,7 @@ impl Volume {
             FatKind::Fat16 => value == 0xFFF7,
             FatKind::Fat32 => value == 0x0FFF_FFF7,
             FatKind::Exfat => value == 0xFFFF_FFF7,
-            FatKind::Ext4 => false,
+            FatKind::Ext4 | FatKind::Ntfs => false,
         }
     }
 

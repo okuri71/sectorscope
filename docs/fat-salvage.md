@@ -11,9 +11,8 @@ next attempt.
 plan → space preflight → export → verify → (later) fix from the export
 ```
 
-This page describes the implemented readers: FAT12, FAT16, FAT32, exFAT and
-ext2/3/4. NTFS builds on the same plan/export/verify skeleton and is the next
-milestone; HFS+ comes last and APFS is out of scope for rebuilds.
+This page describes the implemented readers: FAT12, FAT16, FAT32, exFAT,
+ext2/3/4 and NTFS. HFS+ comes last and APFS is out of scope for rebuilds.
 
 ## Why export first
 
@@ -36,12 +35,12 @@ milestone; HFS+ comes last and APFS is out of scope for rebuilds.
 | FAT32 | Done | Large cards, USB sticks; 4 GiB per-file limit |
 | exFAT | Done | Entry sets, `NoFatChain` contiguous files, FAT-chained files, allocation bitmap, deleted entries |
 | ext2/3/4 | Done | Inode tree, extents, sparse holes, legacy block maps; opt-in unlinked-inode preview |
-| NTFS | Planned | Export/preview before any write |
+| NTFS | Done (preview) | MFT records, runlists, directory indexes, deleted-record preview; resident files skipped |
 | HFS+ | Last | After the tractable formats |
 | APFS | Out of scope | No rebuild; export guidance only |
 
-If the boot sector matches neither FAT, exFAT nor ext4, the command stops with
-a clear message and suggests imaging the source and using a
+If the boot sector matches none of those filesystems, the command stops with a
+clear message and suggests imaging the source and using a
 filesystem-specific tool.
 
 ### exFAT specifics
@@ -93,6 +92,30 @@ and blocks may be reused at any time. It is off by default because the scan is
 linear in the inode count. Inline-data files are reported but not exported, and
 a volume with the encrypt feature warns that encrypted names stay unreadable.
 Symlinks and device/fifo/socket inodes are counted and skipped.
+
+### NTFS specifics
+
+NTFS is record-based. The reader finds the MFT from the boot sector, applies
+the update-sequence fixup to every `FILE` record, decodes the non-resident
+`$DATA` runlist (length/offset nibble pairs, with a zero offset meaning a
+sparse VCN gap), and walks directories through `$INDEX_ROOT` and
+`$INDEX_ALLOCATION` (`$I30`) entries. Large directories are read from their
+`INDX` blocks, fixups included.
+
+Deleted NTFS files lose their directory index entry, so the opt-in preview
+scans MFT records below the live tree instead. Each candidate keeps the name
+from its `$FILE_NAME` attribute, but the parent path is unknown, so it lands
+directly under `deleted/`. `$Bitmap` classifies each data run:
+
+- every cluster still free → `ready`;
+- some clusters reallocated → `partial`, with the reused count in a warning;
+- every cluster reallocated → `overwritten`, so it is not exported by default.
+
+Honest limits: files whose data is **resident** in the MFT record are listed as
+skipped, not guessed; **encrypted** streams are skipped; **compressed** streams
+are exported as their raw compressed bytes and marked `partial`; and an
+`$ATTRIBUTE_LIST` is reported because extra extents in other MFT records are
+not followed yet.
 
 ## What the plan contains
 
@@ -260,7 +283,7 @@ The **Filesystem salvage** tab mirrors the CLI and auto-detects FAT, exFAT or
 ext4 from the boot region:
 
 1. choose a destination directory;
-2. toggle deleted entries, unlinked-inode preview (ext2/3/4), orphaned chains,
+2. toggle deleted entries, unlinked-inode/MFT-record preview, orphaned chains,
    overwritten placeholders, verification and resume;
 3. **Build plan** — read-only, shows geometry, per-entry state, the space
    breakdown and a green/red fits verdict;
@@ -281,8 +304,9 @@ ext4 from the boot region:
 - **ext2/3/4 orphan preview depends on what the filesystem left behind.**
   Deleted inodes without a usable extent root, inline data and encrypted names
   are reported honestly instead of guessed.
-- **NTFS is not parsed yet.** It still uses the read-only check/repair plans
-  and raw carving.
+- **NTFS resident and encrypted data is not exported.** Resident streams live
+  inside MFT records, encrypted streams need the key, and compressed streams
+  are copied in their on-disk compressed form.
 
 ## Related
 

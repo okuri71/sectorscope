@@ -106,7 +106,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Plan and export a FAT12/16/32, exFAT or ext2/3/4 filesystem from an image or device
+    /// Plan and export a FAT12/16/32, exFAT, ext2/3/4 or NTFS filesystem from an image or device
     Salvage {
         target: String,
         /// Destination directory for the exported tree
@@ -121,8 +121,8 @@ enum Commands {
         /// Export orphaned allocations as raw lost+found files
         #[arg(long)]
         lost_chains: bool,
-        /// ext2/3/4: preview unlinked inodes as deleted/inode_<n>.bin
-        #[arg(long)]
+        /// Preview unlinked ext2/3/4 inodes and deleted NTFS MFT records
+        #[arg(long, visible_alias = "orphan-records")]
         orphan_inodes: bool,
         /// Export zero-byte placeholders for fully overwritten entries
         #[arg(long)]
@@ -1653,8 +1653,8 @@ fn cmd_salvage(
             progress.finish();
             match error.unsupported() {
                 Some(message) => bail!(
-                    "{message}. Salvage currently handles FAT12/16/32, exFAT and ext2/3/4; image \
-                     the source first, then use a filesystem-specific tool for other formats."
+                    "{message}. Salvage currently handles FAT12/16/32, exFAT, ext2/3/4 and NTFS; \
+                     image the source first, then use a filesystem-specific tool for other formats."
                 ),
                 None => return Err(anyhow::anyhow!("salvage planning failed: {error}")),
             }

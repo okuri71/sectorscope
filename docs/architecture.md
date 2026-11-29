@@ -22,6 +22,7 @@ sectorscope/
 │   │       ├── image.rs       # offset-preserving imaging, map, resume, rate limit
 │   │       ├── fat.rs         # FAT12/16/32 + exFAT parser, salvage plan, verified export
 │   │       ├── ext4.rs        # ext2/3/4 inode, extent, block-map and orphan preview
+│   │       ├── ntfs.rs        # NTFS MFT, runlist, index and deleted-record reader
 │   │       ├── salvage.rs     # boot-region detection + shared plan/export dispatch
 │   │       ├── impact.rs      # bad/slow media ranges → named files
 │   │       ├── partition.rs   # read-only MBR/GPT/extended-chain forensics
@@ -134,9 +135,10 @@ places where the bytes are synthetic zeros.
 
 ```
 salvage::plan (read-only)           export (writes destination only)
-  detect FAT/exFAT/ext4 at boot        for each exportable entry:
+  detect FAT/exFAT/ext4/NTFS           for each exportable entry:
   FAT/exFAT: FAT copies + entry sets     create parent under live/deleted/lost+found
   ext4: inode table + extent trees       write .part, fsync, rename
+  NTFS: MFT fixups + runlists + indexes
   follow runs, classify entries          CRC32, read back if verifying
   state: ready/partial/overwritten       checkpoint manifest atomically
   space preflight (hard gate)              │

@@ -229,9 +229,9 @@ missing. See [evidence.md](evidence.md).
 
 ### `salvage <target> --dest DIR`
 
-Plan and export a FAT12/16/32, exFAT or ext2/3/4 filesystem from a device or
-image, export-first. The filesystem is detected from the boot sector. Without
-`--export` it only prints the plan and the space requirement.
+Plan and export a FAT12/16/32, exFAT, ext2/3/4 or NTFS filesystem from a device
+or image, export-first. The filesystem is detected from the boot sector.
+Without `--export` it only prints the plan and the space requirement.
 
 ```sh
 # plan only
@@ -251,17 +251,19 @@ sectorscope-cli salvage disk.img --dest /mnt/backup/salvage --export \
 | `--export` | Write the tree after a successful space preflight |
 | `--no-deleted` | Exclude deleted entries |
 | `--lost-chains` | Export orphaned allocations as `lost+found/lost_<cluster>.bin` |
-| `--orphan-inodes` | ext2/3/4: preview unlinked inodes as `deleted/inode_<n>.bin` using the block bitmap |
+| `--orphan-inodes` | Preview unlinked ext2/3/4 inodes and deleted NTFS MFT records; alias `--orphan-records` |
 | `--include-overwritten` | Write zero-byte placeholders for fully overwritten entries |
 | `--no-verify` | Skip the post-write CRC32 read-back |
 | `--no-resume` | Ignore an existing manifest and rewrite everything |
 | `--plan FILE` | Save the plan/structure JSON |
 | `--json` | Print the plan or export report as JSON |
 
-For ext2/3/4, `--orphan-inodes` adds a linear inode-table scan. Unlinked
-inodes have no name, so their paths are placeholders, and any block the
-allocation bitmap reports as reused downgrades the entry to `partial` or
-`overwritten`.
+`--orphan-inodes` adds a linear unlinked-entry scan. On ext2/3/4 it walks the
+inode table; unlinked inodes have no name, so their paths are placeholders. On
+NTFS it walks MFT records that are no longer in use and keeps the name from
+`$FILE_NAME`, but the parent path is unknown. In both cases the allocation
+bitmap (`$Bitmap` for NTFS) downgrades an entry to `partial` or `overwritten`
+when its blocks were reused.
 
 The export writes `live/`, `deleted/` and `lost+found/` plus
 `sectorscope-fat-tree.json` and `sectorscope-fat-manifest.json`. Verified files

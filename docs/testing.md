@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (83 tests, all passing):
+Current coverage (87 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -28,6 +28,7 @@ Current coverage (83 tests, all passing):
 | FAT salvage | FAT12/FAT32 boot parsing, VFAT LFN checksum/assembly, live/deleted/nested planning, fragmented chains, overwritten detection, lost chains, export + verify + resume |
 | exFAT salvage | boot geometry, entry sets and UTF-16 names, `NoFatChain` contiguous files, FAT-chained fragments, deleted entries, bitmap-based lost chains, export + verify |
 | ext4 salvage | ext2/ext3/ext4 naming from feature flags, extent trees, sparse holes, legacy block maps, directory walk, unlinked-inode preview with block-bitmap states, export + verify |
+| NTFS salvage | boot geometry and record-size calculation, fixup validation, runlist decoding with sparse holes and signed deltas, directory index walk, deleted-record preview with `$Bitmap` states, export + verify |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
@@ -145,7 +146,34 @@ Verify that:
 - `--orphan-inodes` lists the deleted inode as `inode_<n>.bin` with a block
   bitmap verdict, and the default plan does not scan for it.
 
-## 6. Hex finder check
+## 6. NTFS preview check
+
+NTFS images can be built and populated with the ntfs-3g userspace tools, no
+mount or root required:
+
+```sh
+N=/tmp/ntfstest; rm -rf "$N"; mkdir -p "$N"
+dd if=/dev/zero of="$N/ntfs.img" bs=1M count=32 status=none
+/sbin/mkfs.ntfs -q -F "$N/ntfs.img"
+head -c 5000 /dev/urandom > "$N/blob.bin"
+/sbin/ntfscp "$N/ntfs.img" "$N/blob.bin" BLOB.BIN
+sectorscope-cli salvage "$N/ntfs.img" --dest "$N/out"
+sectorscope-cli salvage "$N/ntfs.img" --dest "$N/out" --export
+cmp "$N/blob.bin" "$N/out/live/BLOB.BIN"
+sectorscope-cli verify "$N/out/sectorscope-fat-manifest.json"
+```
+
+Verify that:
+
+- the plan names the filesystem `NTFS` and the cluster size from the boot
+  sector,
+- NTFS metadata records (`$MFT`, `$Extend`, …) do not appear as user files,
+- a non-resident file exports byte for byte and verifies healthy,
+- a resident (very small) file is reported as skipped rather than exported,
+- `--orphan-inodes` (alias `--orphan-records`) previews deleted MFT records
+  with `$Bitmap`-based ready/partial/overwritten states.
+
+## 7. Hex finder check
 
 ```sh
 printf '\0\0Hello World\0HELLO WORLD\0' > /tmp/find.bin
@@ -159,7 +187,7 @@ Verify that offsets are byte-accurate, case folding is optional, printable-run
 mode ignores short runs, and the GUI **Hex / ASCII** tab lists hits and jumps
 to one when clicked.
 
-## 7. Health sweep check
+## 8. Health sweep check
 
 The health feature is read-only and needs no writes:
 
@@ -176,7 +204,7 @@ Verify that:
 - an unreadable drive reports the exact reason instead of a blank grade,
 - exit code is `1` when any drive is `WARNING`/`CRITICAL`.
 
-## 8. Forensics check
+## 9. Forensics check
 
 Partition tables and impact mapping both work on synthetic images:
 
@@ -206,7 +234,7 @@ Verify that:
 - the GUI **Forensics** tab runs both reports without blocking the window and
   the table scrolls within the pane.
 
-## 9. Verification, evidence and contact-sheet check
+## 10. Verification, evidence and contact-sheet check
 
 ```sh
 # after an export
@@ -234,7 +262,7 @@ Verify that:
 - **Recovery → Load thumbnails** shows recovered JPEG/PNG/GIF copies and skips
   undecodable files.
 
-## 10. Manual GUI check (X11)
+## 11. Manual GUI check (X11)
 
 ```sh
 WINIT_UNIX_BACKEND=x11 ./target/debug/sectorscope

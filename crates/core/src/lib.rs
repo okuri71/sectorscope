@@ -19,6 +19,7 @@ pub mod hex;
 pub mod history;
 pub mod image;
 pub mod impact;
+pub mod ntfs;
 pub mod partition;
 pub mod progress;
 pub mod report;
