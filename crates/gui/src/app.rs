@@ -5249,12 +5249,20 @@ impl SectorScopeApp {
                 ui.selectable_value(&mut self.check.use_repair, false, "Read-only check");
                 ui.selectable_value(&mut self.check.use_repair, true, "Repair plan");
             });
+            let view = check_view(
+                &fs_info,
+                self.check.use_repair,
+                self.check.running,
+                self.check.acknowledge_backup,
+                &self.check.confirmation,
+                &expected,
+            );
             ui.label(format!(
                 "Filesystem: {}   •   mounted: {}",
                 fs_info.fstype.as_deref().unwrap_or("unknown"),
-                yes_no(fs_info.mounted)
+                yes_no(view.mounted)
             ));
-            if fs_info.mounted {
+            if view.mounted {
                 ui.label(
                     RichText::new(
                         "Unmount the filesystem before running any check. Mounted filesystems can \
@@ -5264,11 +5272,7 @@ impl SectorScopeApp {
                 );
             }
 
-            let plan = if self.check.use_repair {
-                fs_info.repair.as_ref()
-            } else {
-                fs_info.check.as_ref()
-            };
+            let plan = view.plan;
             match plan {
                 Some(plan) => {
                     ui.add_space(4.0);
@@ -5313,13 +5317,8 @@ impl SectorScopeApp {
                                     .desired_width(340.0),
                             );
                         });
-                        let enabled = plan.available
-                            && self.check.acknowledge_backup
-                            && self.check.confirmation.trim() == expected
-                            && !fs_info.mounted
-                            && !self.check.running;
                         if ui
-                            .add_enabled(enabled, egui::Button::new("Run repair").fill(RED))
+                            .add_enabled(view.can_repair, egui::Button::new("Run repair").fill(RED))
                             .clicked()
                         {
                             start_check = true;
@@ -5327,7 +5326,7 @@ impl SectorScopeApp {
                         }
                     } else if ui
                         .add_enabled(
-                            plan.available && !fs_info.mounted && !self.check.running,
+                            view.can_run,
                             egui::Button::new("Run read-only check").fill(ACCENT),
                         )
                         .clicked()
@@ -5479,6 +5478,41 @@ fn kv(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
     ui.label(RichText::new(label).color(MUTED));
     ui.label(value.into());
     ui.end_row();
+}
+
+/// Whether the check/repair buttons may run, separated from egui so mounted
+/// and unmounted platform plans can be tested without a display.
+struct CheckView<'a> {
+    mounted: bool,
+    plan: Option<&'a fs::CheckPlan>,
+    can_run: bool,
+    can_repair: bool,
+}
+
+fn check_view<'a>(
+    fs_info: &'a FsInfo,
+    repair: bool,
+    running: bool,
+    acknowledge_backup: bool,
+    confirmation: &str,
+    expected: &str,
+) -> CheckView<'a> {
+    let plan = if repair {
+        fs_info.repair.as_ref()
+    } else {
+        fs_info.check.as_ref()
+    };
+    let ready = plan.map(|plan| plan.available).unwrap_or(false) && !fs_info.mounted && !running;
+    CheckView {
+        mounted: fs_info.mounted,
+        plan,
+        can_run: !repair && ready && plan.map(|plan| plan.read_only).unwrap_or(false),
+        can_repair: repair
+            && ready
+            && plan.map(|plan| !plan.read_only).unwrap_or(false)
+            && acknowledge_backup
+            && confirmation.trim() == expected,
+    }
 }
 
 /// The Health-tab flash rows, separated from egui so they can be tested with
@@ -5885,6 +5919,112 @@ mod tests {
         assert_eq!(row(&rows, "Manufactured"), Some("2020-06"));
         assert_eq!(row(&rows, "Life used"), Some("about 85%"));
         assert!(row(&rows, "Pre-EOL").unwrap().contains("80%"));
+    }
+
+    fn plan(preview: &str, read_only: bool) -> fs::CheckPlan {
+        fs::CheckPlan {
+            tool: Some(PathBuf::from(preview.split_whitespace().next().unwrap())),
+            args: Vec::new(),
+            read_only,
+            available: true,
+            needs_root: true,
+            command_preview: preview.to_string(),
+            install_hint: None,
+            warning: None,
+            notes: Vec::new(),
+        }
+    }
+
+    fn fs_info(
+        fstype: &str,
+        mounted: bool,
+        check: fs::CheckPlan,
+        repair: fs::CheckPlan,
+    ) -> FsInfo {
+        FsInfo {
+            fstype: Some(fstype.to_string()),
+            label: None,
+            uuid: None,
+            mountpoints: if mounted {
+                vec!["C:\\".to_string()]
+            } else {
+                Vec::new()
+            },
+            mounted,
+            mounted_read_write: mounted,
+            check: Some(check),
+            repair: Some(repair),
+            metadata: fs::FsMetadata::default(),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unmounted_windows_plan_allows_check_and_gated_repair() {
+        let fs = fs_info(
+            "ntfs",
+            false,
+            plan("chkdsk.exe C:", true),
+            plan("chkdsk.exe C: /f", false),
+        );
+        let check = check_view(&fs, false, false, false, "", "REPAIR C:");
+        assert!(!check.mounted);
+        assert_eq!(check.plan.unwrap().command_preview, "chkdsk.exe C:");
+        assert!(check.can_run);
+        assert!(!check.can_repair);
+
+        let pending = check_view(&fs, true, false, false, "", "REPAIR C:");
+        assert!(!pending.can_repair);
+        let confirmed = check_view(
+            &fs,
+            true,
+            false,
+            true,
+            "REPAIR C:",
+            "REPAIR C:",
+        );
+        assert!(confirmed.can_repair);
+    }
+
+    #[test]
+    fn mounted_plan_blocks_check_and_repair() {
+        let fs = fs_info(
+            "ntfs",
+            true,
+            plan("chkdsk.exe C:", true),
+            plan("chkdsk.exe C: /f", false),
+        );
+        let check = check_view(&fs, false, false, false, "", "REPAIR C:");
+        assert!(check.mounted);
+        assert!(!check.can_run);
+        let repair = check_view(
+            &fs,
+            true,
+            false,
+            true,
+            "REPAIR C:",
+            "REPAIR C:",
+        );
+        assert!(!repair.can_repair);
+    }
+
+    #[test]
+    fn macos_plan_is_shown_and_respects_the_running_state() {
+        let fs = fs_info(
+            "hfsplus",
+            false,
+            plan("fsck_hfs -n /dev/disk2s1", true),
+            plan("fsck_hfs -f -y /dev/disk2s1", false),
+        );
+        let view = check_view(&fs, false, false, false, "", "REPAIR /dev/rdisk2s1");
+        assert_eq!(
+            view.plan.unwrap().command_preview,
+            "fsck_hfs -n /dev/disk2s1"
+        );
+        assert!(view.can_run);
+
+        let running = check_view(&fs, false, true, false, "", "REPAIR /dev/rdisk2s1");
+        assert!(!running.can_run);
     }
 }
 

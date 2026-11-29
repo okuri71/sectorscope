@@ -22,6 +22,7 @@ supported path and the honest gaps.
 | [CLI reference](cli.md) | Commands, flags, exit codes, examples. |
 | [Recovery guide](recovery.md) | Filetypes, spatial estimates, carving limits. |
 | [Platform support](platforms.md) | Linux / Windows / macOS status matrix. |
+| [Platform checks](platform-checks.md) | `chkdsk`, `fsck_hfs`/`fsck_msdos`/`fsck_exfat` and the shared repair gates. |
 | [Linux build](linux-build.md) | Packages, build, privileges, packaging. |
 | [Network recovery](network-recovery.md) | Recovering media attached to another PC. |
 | [Catalina 10.15](catalina.md) | Why Catalina needs a legacy-compatible build. |

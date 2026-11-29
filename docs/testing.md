@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (112 core tests, all passing, plus 2 display-free GUI tests):
+Current coverage (113 core tests, all passing, plus 5 display-free GUI tests):
 
 | Area | Tests |
 | --- | --- |
@@ -32,7 +32,8 @@ Current coverage (112 core tests, all passing, plus 2 display-free GUI tests):
 | HFS+ salvage | volume-header geometry and timestamps, non-HFS rejection, catalog key/UTF-16 paths, catalog fork continued through the extent overflow B-tree, deleted stale-node preview with allocation-bitmap states, export + verify |
 | Re-link | FAT: dry run writes nothing, apply re-links a deleted entry, read-back verification, exact backup/confirmation gates, undo restores the image byte-for-byte, an unverified export is refused. exFAT: entry-set checksum, allocation bitmap reuse, full UTF-16 name, apply + byte-exact undo |
 | Flash | SD CID identity/manufacture-date parsing, CSD capacity/block size, SSR speed class/UHS grade/AU size, eMMC lifetime bands and PRE_EOL grading, eMMC sysfs directory read end to end, USB bridge VID/PID discovery, image targets report no flash telemetry |
-| GUI (unit) | synthetic SD and eMMC flash reports produce the expected Health-tab rows (no display needed) |
+| Utilities | Windows elevation output parsing (`True`/`False`, case and newline tolerant) |
+| GUI (unit) | synthetic SD and eMMC flash reports produce the expected Health-tab rows; synthetic mounted/unmounted Windows `chkdsk` and macOS `fsck_hfs` plans drive the check/repair button gates (no display needed) |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
@@ -342,8 +343,11 @@ covered by `device::tests::parses_windows_diskdrive_json`,
 `platform_mount_fallback_treats_attached_volumes_as_busy`. The platform
 check/repair planners are covered by
 `fs::tests::windows_plans_use_chkdsk_and_gate_repair` and
-`fs::tests::macos_plans_use_raw_disk_paths_and_fsck`; no Windows/macOS host
-was available, so the platform commands themselves remain unverified.
+`fs::tests::macos_plans_use_raw_disk_paths_and_fsck`, and the GUI gate logic by
+`unmounted_windows_plan_allows_check_and_gated_repair`,
+`mounted_plan_blocks_check_and_repair` and
+`macos_plan_is_shown_and_respects_the_running_state`; no Windows/macOS host was
+available, so the platform commands themselves remain unverified.
 
 A real 8 GB SD card in a Realtek `0bda:0129` USB reader was also checked on
 2026-11-29. The CLI and GUI both reported TM/SE08G, manufactured 2014-09,

@@ -63,9 +63,10 @@ PowerShell calls, raw reads and `\\.\PhysicalDriveN` path handling have **not**
 been compiled or executed on Windows here. Partitions without a drive letter
 are skipped. SMART runs through `smartctl.exe` with the same JSON parser as
 Linux, and check/repair plans use `chkdsk X:` / `chkdsk X: /f` behind the same
-backup and exact-`REPAIR` gates; execution still needs an elevation check that
-this scaffold does not implement yet. Treat the Windows entry as a starting
-point, not a supported build.
+backup and exact-`REPAIR` gates. `util::is_root()` probes the process for an
+elevated administrator token with a cached PowerShell query. The probe is
+unit-tested on its output but has not run on Windows. Treat the Windows entry
+as a starting point, not a supported build. Details: [platform-checks.md](platform-checks.md).
 
 ### macOS
 
@@ -86,7 +87,7 @@ SMART uses `smartctl` with the raw `/dev/rdiskN` path normalized to
 `/dev/diskN`, and check/repair plans use the built-in `fsck_hfs`, `fsck_msdos`
 and `fsck_exfat` (`-n` for read-only, `-y` for gated repair). APFS still has no
 offline fsck and remains guidance-only; execution and TCC permissions are
-untested.
+untested. Details: [platform-checks.md](platform-checks.md).
 
 ### macOS Catalina 10.15 (extra version)
 

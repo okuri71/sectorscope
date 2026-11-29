@@ -7,7 +7,7 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 | Milestone | State |
 | --- | --- |
-| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7`, `m8a`, `m8b`, `m8c`, `m8d` |
+| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7`, `m8a`, `m8b`, `m8c`, `m8d`, `m8e` |
 | M1 triage + history | Done |
 | M2 image-first acquisition | Done |
 | M3 FAT12/16/32 salvage + space gate + export/verify | Done |
@@ -19,11 +19,16 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- `548b26d` M8: platform SMART/check planning and headless GUI flash tests
+- M8: Windows elevation probe, GUI check-plan tests and platform-check docs
+  (tag `m8e`): a cached PowerShell administrator probe behind `is_root`,
+  headless tests for mounted/unmounted `chkdsk`/`fsck_hfs` button gates, and
+  `docs/platform-checks.md` covering every platform plan and gate.
+  **113 core tests + 5 GUI tests pass.**
+
+Earlier: `548b26d` M8: platform SMART/check planning and headless GUI flash tests
   (tag `m8d`): `smartctl` path normalization for macOS raw disks, `chkdsk` and
   `fsck_hfs`/`fsck_msdos`/`fsck_exfat` check/repair plans behind the existing
   gates, an end-to-end eMMC sysfs test and two pure-render Health-row tests.
-  **112 core tests + 2 GUI tests pass.**
 
 Earlier: `42fcfdd` M8 platform partitions/mounts, flash docs and real-card
 fixes (tag `m8c`): Windows `Get-Partition`/`Get-Volume` and macOS
@@ -43,6 +48,7 @@ Earlier: `a8cc344` M8 flash telemetry + platform scaffolds (tag `m8b`),
 - `docs/fat-salvage.md` — export-first pipeline for FAT/exFAT/ext4/NTFS.
 - `docs/relink.md` — re-link gates, journal, exFAT details, GUI, limits.
 - `docs/health.md` — SMART, flash identity, SD CID age and wear.
+- `docs/platform-checks.md` — per-platform check/repair commands and gates.
 - `docs/flash-telemetry.md` — SD CSD/SSR and eMMC lifetime register layouts.
 - `docs/testing.md` — every feature exercised without root.
 - `crates/core/src/relink.rs` — FAT/exFAT planner, journal, apply, undo.
@@ -55,8 +61,8 @@ Earlier: `a8cc344` M8 flash telemetry + platform scaffolds (tag `m8b`),
 
 ```sh
 cd sectorscope
-cargo test -p sectorscope-core          # 112 passed
-cargo test -p sectorscope-gui           # 2 flash-row tests, no display
+cargo test -p sectorscope-core          # 113 passed
+cargo test -p sectorscope-gui           # 5 tests (flash rows + check gates), no display
 cargo check --workspace                 # GUI included
 cargo build -p sectorscope-cli
 ./target/debug/sectorscope-cli selftest
@@ -153,6 +159,8 @@ because writing a real exFAT volume needs mounting.
 - Check/repair planning: Windows `chkdsk X:` (read-only) and `chkdsk X: /f`
   (gated); macOS `fsck_hfs`, `fsck_msdos` and `fsck_exfat` with `-n`/`-y`.
   APFS returns no plan and stays guidance-only.
+- Windows elevation: `util::is_root()` runs one cached PowerShell principal
+  query. macOS uses the real uid as before.
 
 All parsers and planners have unit tests that run on Linux. **No Windows or
 macOS build or run has been performed here**; commands, raw reads, elevation
@@ -178,8 +186,9 @@ and a decimal-only sysfs serial override; both are fixed and covered by tests.
    fixture-tested only (the sysfs directory read is now tested end to end).
    Validate on an eMMC 5.0+ host before calling those fields confirmed.
 2. **Windows/macOS.** Compile and exercise the scaffolds on those hosts,
-   including `chkdsk`/`fsck` execution, Windows elevation detection and GUI
-   support per platform.
+   including `chkdsk`/`fsck` execution, the PowerShell elevation probe and GUI
+   support per platform. The probe's output parser is tested; its Windows
+   execution is not.
 
 ## Important register layouts (for the next session)
 
@@ -218,8 +227,8 @@ and a decimal-only sysfs serial override; both are fixed and covered by tests.
 
 ## Definition of done for the next session
 
-- `cargo test -p sectorscope-core` green (currently 112).
-- `cargo test -p sectorscope-gui` green (2 flash-row tests).
+- `cargo test -p sectorscope-core` green (currently 113).
+- `cargo test -p sectorscope-gui` green (5 tests).
 - `cargo check --workspace` green.
 - HFS+ preview, export and verify demonstrated on the synthetic image.
 - Flash CSD/SSR/eMMC/USB parsing covered by tests; platform parsers covered.

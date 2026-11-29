@@ -181,7 +181,33 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-#[cfg(not(unix))]
+/// Parse the `True`/`False` printed by the Windows elevation probe.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn parse_windows_elevation(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("true")
+}
+
+/// Windows has no uid 0; "root" means an elevated administrator token. The
+/// probe runs once and is cached, because check-plan previews ask repeatedly.
+#[cfg(target_os = "windows")]
+pub fn is_root() -> bool {
+    use std::sync::OnceLock;
+
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        let script = "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .map(|output| {
+                output.status.success()
+                    && parse_windows_elevation(&String::from_utf8_lossy(&output.stdout))
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 pub fn is_root() -> bool {
     false
 }
@@ -323,6 +349,14 @@ pub fn command_output(command: &str, args: &[&str]) -> io::Result<std::process::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_elevation_output_is_parsed() {
+        assert!(parse_windows_elevation("True\r\n"));
+        assert!(parse_windows_elevation("true"));
+        assert!(!parse_windows_elevation("False"));
+        assert!(!parse_windows_elevation(""));
+    }
 
     #[test]
     fn bytes_are_decimal() {

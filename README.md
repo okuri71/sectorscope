@@ -141,6 +141,7 @@ Start at [docs/README.md](docs/README.md):
 - [Forensics: partitions and file impact](docs/forensics.md)
 - [Verification, evidence and contact sheets](docs/evidence.md)
 - [Platform support matrix](docs/platforms.md)
+- [Platform check/repair plans](docs/platform-checks.md)
 - [Linux build and packaging](docs/linux-build.md)
 - [Recovering media on another PC over the network](docs/network-recovery.md)
 - [macOS Catalina 10.15 notes](docs/catalina.md)
