@@ -5,6 +5,20 @@ on:
   pull_request:
 
 jobs:
+  linux-tests:
+    name: Linux tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install filesystem and windowing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dosfstools libxkbcommon-dev libwayland-dev \
+            libx11-dev libgl1-mesa-dev
+      - name: Run the full suite
+        run: cargo test --workspace
+
   compile-check:
     name: ${{ matrix.os }} compile check
     strategy:

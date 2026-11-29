@@ -5280,7 +5280,13 @@ impl SectorScopeApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("☐").color(ORANGE));
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(blocker.reason.as_str()).color(ORANGE));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ({})",
+                                        blocker.reason, blocker.context
+                                    ))
+                                    .color(ORANGE),
+                                );
                                 ui.label(RichText::new(blocker.fix.as_str()).small().color(MUTED));
                             });
                         });
@@ -5470,10 +5476,22 @@ fn kv(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
     ui.end_row();
 }
 
-/// One reason a check/repair cannot start, with the action that clears it.
+/// One reason a check/repair cannot start, with the action that clears it and
+/// the detected filesystem/mount context.
 struct CheckBlocker {
     reason: String,
     fix: String,
+    context: String,
+}
+
+impl CheckBlocker {
+    fn new(reason: impl Into<String>, fix: impl Into<String>, context: &str) -> Self {
+        Self {
+            reason: reason.into(),
+            fix: fix.into(),
+            context: context.to_string(),
+        }
+    }
 }
 
 /// Whether the check/repair buttons may run, separated from egui so mounted
@@ -5499,26 +5517,34 @@ fn check_view<'a>(
     } else {
         fs_info.check.as_ref()
     };
+    let context = match (fs_info.fstype.as_deref(), fs_info.mountpoints.first()) {
+        (Some(fstype), Some(mountpoint)) => format!("{fstype} at {mountpoint}"),
+        (Some(fstype), None) => fstype.to_string(),
+        (None, Some(mountpoint)) => mountpoint.clone(),
+        (None, None) => "unknown filesystem".to_string(),
+    };
     let mut blockers = Vec::new();
     match plan {
-        None => blockers.push(CheckBlocker {
-            reason: "No automated check/repair plan exists for this filesystem.".to_string(),
-            fix: "Use raw scan or carving instead.".to_string(),
-        }),
+        None => blockers.push(CheckBlocker::new(
+            "No automated check/repair plan exists.",
+            "Use raw scan or carving instead.",
+            &context,
+        )),
         Some(plan) => {
             if !plan.available {
-                blockers.push(CheckBlocker {
-                    reason: "The required check tool is not installed.".to_string(),
-                    fix: format!(
+                blockers.push(CheckBlocker::new(
+                    "The required check tool is not installed.",
+                    format!(
                         "Install {}.",
                         plan.install_hint.as_deref().unwrap_or("the required tool")
                     ),
-                });
+                    &context,
+                ));
             }
             if fs_info.mounted {
-                blockers.push(CheckBlocker {
-                    reason: "The filesystem is mounted.".to_string(),
-                    fix: format!(
+                blockers.push(CheckBlocker::new(
+                    "The filesystem is mounted.",
+                    format!(
                         "Unmount {} and rescan.",
                         fs_info
                             .mountpoints
@@ -5526,32 +5552,37 @@ fn check_view<'a>(
                             .map(String::as_str)
                             .unwrap_or("the volume")
                     ),
-                });
+                    &context,
+                ));
             }
             if running {
-                blockers.push(CheckBlocker {
-                    reason: "A check is already running.".to_string(),
-                    fix: "Wait for it to finish.".to_string(),
-                });
+                blockers.push(CheckBlocker::new(
+                    "A check is already running.",
+                    "Wait for it to finish.",
+                    &context,
+                ));
             }
             if repair {
                 if plan.read_only {
-                    blockers.push(CheckBlocker {
-                        reason: "This filesystem only has a read-only plan.".to_string(),
-                        fix: "Use raw recovery; there is no safe automated repair.".to_string(),
-                    });
+                    blockers.push(CheckBlocker::new(
+                        "This filesystem only has a read-only plan.",
+                        "Use raw recovery; there is no safe automated repair.",
+                        &context,
+                    ));
                 }
                 if !acknowledge_backup {
-                    blockers.push(CheckBlocker {
-                        reason: "The backup acknowledgement is unticked.".to_string(),
-                        fix: "Tick the backup checkbox below.".to_string(),
-                    });
+                    blockers.push(CheckBlocker::new(
+                        "The backup acknowledgement is unticked.",
+                        "Tick the backup checkbox below.",
+                        &context,
+                    ));
                 }
                 if confirmation.trim() != expected {
-                    blockers.push(CheckBlocker {
-                        reason: "The confirmation does not match.".to_string(),
-                        fix: format!("Type {expected} exactly."),
-                    });
+                    blockers.push(CheckBlocker::new(
+                        "The confirmation does not match.",
+                        format!("Type {expected} exactly."),
+                        &context,
+                    ));
                 }
             }
         }
@@ -6030,6 +6061,10 @@ mod tests {
             .blockers
             .iter()
             .any(|b| b.fix.contains("Type REPAIR C:")));
+        assert!(pending
+            .blockers
+            .iter()
+            .all(|b| b.context.contains("ntfs")));
         let confirmed = check_view(
             &fs,
             true,
@@ -6057,6 +6092,10 @@ mod tests {
             .blockers
             .iter()
             .any(|b| b.fix.contains("Unmount C:\\")));
+        assert!(check
+            .blockers
+            .iter()
+            .all(|b| b.context.contains("ntfs at")));
         let repair = check_view(
             &fs,
             true,

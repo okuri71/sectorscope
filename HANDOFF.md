@@ -7,7 +7,7 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 | Milestone | State |
 | --- | --- |
-| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7`, `m8a`, `m8b`, `m8c`, `m8d`, `m8e`, `m8f`, `m8g` |
+| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7`, `m8a`, `m8b`, `m8c`, `m8d`, `m8e`, `m8f`, `m8g`, `m8h` |
 | M1 triage + history | Done |
 | M2 image-first acquisition | Done |
 | M3 FAT12/16/32 salvage + space gate + export/verify | Done |
@@ -19,11 +19,16 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- `3ae9197` M8: blocker fixes, macOS CI and a real FAT check (tag `m8g`): every Check-tab
-  blocker now carries its clearing action, the compile job covers both
-  `windows-latest` and `macos-latest`, and a CLI integration test builds a
-  4 MiB FAT12 image and runs a read-only `fsck.fat` on it.
-  **113 core + 5 GUI + 2 CLI tests pass.**
+- M8: repair-gate test, Linux CI and blocker context (tag `m8h`): a second
+  FAT12 integration test proves repair is refused without the backup
+  acknowledgement and with a wrong confirmation, CI runs the full suite on
+  Ubuntu, and each blocker shows the detected filesystem/mountpoint.
+  **113 core + 5 GUI + 3 CLI tests pass.**
+
+Earlier: `3ae9197` M8: blocker fixes, macOS CI and a real FAT check
+(tag `m8g`): every Check-tab blocker carries its clearing action, the compile
+job covers both `windows-latest` and `macos-latest`, and a CLI integration test
+builds a 4 MiB FAT12 image and runs a read-only `fsck.fat` on it.
 
 Earlier: `3c79bdc` M8: named check blockers, CLI dry-run test and Windows CI
 (tag `m8f`): the Check tab names every failing gate instead of only disabling
@@ -74,7 +79,7 @@ Earlier: `a8cc344` M8 flash telemetry + platform scaffolds (tag `m8b`),
 cd sectorscope
 cargo test -p sectorscope-core          # 113 passed
 cargo test -p sectorscope-gui           # 5 tests (flash rows + check gates), no display
-cargo test -p sectorscope-cli           # 2 tests (plan preview + real FAT12 fsck)
+cargo test -p sectorscope-cli           # 3 tests (plan preview + FAT12 fsck + repair refusal)
 cargo check --workspace --all-targets   # compiles tests too
 cargo check --workspace                 # GUI included
 cargo build -p sectorscope-cli
@@ -174,12 +179,12 @@ because writing a real exFAT volume needs mounting.
   APFS returns no plan and stays guidance-only.
 - Windows elevation: `util::is_root()` runs one cached PowerShell principal
   query. macOS uses the real uid as before.
-- `.github/workflows/platform-check.yml` compiles the workspace with
-  `--all-targets` on `windows-latest` and `macos-latest`. The workflow has not
-  run here.
-- A CLI integration test validates the read-only path end to end: `mkfs.fat`
-  builds a FAT12 image, `check --run --json` runs `fsck.fat -n`, and the
-  report is asserted. It skips when dosfstools is missing.
+- `.github/workflows/platform-check.yml` runs the full suite on Ubuntu (with
+  dosfstools) and compiles with `--all-targets` on `windows-latest` and
+  `macos-latest`. The workflow has not run here.
+- CLI integration tests validate the read-only path end to end (`mkfs.fat`
+  builds a FAT12 image, `check --run --json` runs `fsck.fat -n`) and prove
+  repair is refused without both gates. They skip when dosfstools is missing.
 
 All parsers and planners have unit tests that run on Linux. **No Windows or
 macOS build or run has been performed here**; commands, raw reads, elevation
@@ -249,7 +254,7 @@ and a decimal-only sysfs serial override; both are fixed and covered by tests.
 
 - `cargo test -p sectorscope-core` green (currently 113).
 - `cargo test -p sectorscope-gui` green (5 tests).
-- `cargo test -p sectorscope-cli` green (2 tests).
+- `cargo test -p sectorscope-cli` green (3 tests).
 - `cargo check --workspace --all-targets` green.
 - `cargo check --workspace` green.
 - HFS+ preview, export and verify demonstrated on the synthetic image.

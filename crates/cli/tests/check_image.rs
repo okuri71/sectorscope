@@ -1,4 +1,4 @@
-//! End-to-end read-only check against a small FAT12 image.
+//! End-to-end checks against a small FAT12 image.
 //!
 //! Skipped when `mkfs.fat` or `fsck.fat` is not installed, so the suite stays
 //! green on hosts (and CI images) without dosfstools.
@@ -23,15 +23,15 @@ fn scratch_image() -> PathBuf {
     dir.join("fat12.img")
 }
 
-#[test]
-fn read_only_check_runs_fsck_fat_on_a_small_fat_image() {
+/// Build a clean 4 MiB FAT12 image, or return `None` when dosfstools is absent.
+fn fat12_image() -> Option<PathBuf> {
     let Some(mkfs) = util::which("mkfs.fat") else {
         eprintln!("skipping: mkfs.fat is not installed");
-        return;
+        return None;
     };
     if util::which("fsck.fat").is_none() {
         eprintln!("skipping: fsck.fat is not installed");
-        return;
+        return None;
     }
 
     let image = scratch_image();
@@ -48,6 +48,20 @@ fn read_only_check_runs_fsck_fat_on_a_small_fat_image() {
         let _ = std::fs::remove_dir_all(image.parent().unwrap());
         panic!("mkfs.fat failed");
     }
+    Some(image)
+}
+
+fn cleanup(image: &PathBuf) {
+    if let Some(dir) = image.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn read_only_check_runs_fsck_fat_on_a_small_fat_image() {
+    let Some(image) = fat12_image() else {
+        return;
+    };
 
     let output = Command::new(env!("CARGO_BIN_EXE_sectorscope-cli"))
         .arg("check")
@@ -57,7 +71,7 @@ fn read_only_check_runs_fsck_fat_on_a_small_fat_image() {
         .expect("run check");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let _ = std::fs::remove_dir_all(image.parent().unwrap());
+    cleanup(&image);
 
     assert!(
         output.status.success(),
@@ -70,4 +84,50 @@ fn read_only_check_runs_fsck_fat_on_a_small_fat_image() {
     let command = outcome["command"].as_str().expect("command string");
     assert!(command.contains("fsck.fat"), "command was {command}");
     assert!(command.contains("fat12.img"), "command was {command}");
+}
+
+#[test]
+fn repair_is_refused_without_backup_and_exact_confirmation() {
+    let Some(image) = fat12_image() else {
+        return;
+    };
+    let expected = format!("REPAIR {}", image.display());
+    let cli = env!("CARGO_BIN_EXE_sectorscope-cli");
+
+    let missing_backup = Command::new(cli)
+        .arg("check")
+        .arg(&image)
+        .args(["--run", "--repair"])
+        .arg("--confirm")
+        .arg(&expected)
+        .output()
+        .expect("run check");
+    let stderr = String::from_utf8_lossy(&missing_backup.stderr).to_string();
+    assert!(
+        !missing_backup.status.success(),
+        "repair must be refused without the backup acknowledgement"
+    );
+    assert!(
+        stderr.contains("backup acknowledgement is required"),
+        "stderr was {stderr}"
+    );
+
+    let wrong_confirmation = Command::new(cli)
+        .arg("check")
+        .arg(&image)
+        .args(["--run", "--repair", "--i-have-a-backup"])
+        .arg("--confirm")
+        .arg("REPAIR /nonexistent")
+        .output()
+        .expect("run check");
+    let stderr = String::from_utf8_lossy(&wrong_confirmation.stderr).to_string();
+    cleanup(&image);
+    assert!(
+        !wrong_confirmation.status.success(),
+        "repair must be refused with the wrong confirmation"
+    );
+    assert!(
+        stderr.contains("confirmation must be exactly"),
+        "stderr was {stderr}"
+    );
 }
