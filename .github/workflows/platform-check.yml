@@ -5,9 +5,13 @@ on:
   pull_request:
 
 jobs:
-  windows-check:
-    name: Windows compile check
-    runs-on: windows-latest
+  compile-check:
+    name: ${{ matrix.os }} compile check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

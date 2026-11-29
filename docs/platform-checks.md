@@ -120,8 +120,13 @@ headless unit tests with synthetic mounted/unmounted Windows and macOS plans.
 
 `check_dry_run_lines` is pure and unit-tested, so `check` without `--run` is
 proven to print the planned `chkdsk`/`fsck_hfs` command and repair hint without
-starting a process. `.github/workflows/platform-check.yml` compiles the whole
-workspace, including test targets, on `windows-latest`.
+starting a process. A CLI integration test goes further on Linux: it builds a
+4 MiB FAT12 image with `mkfs.fat`, runs `check --run --json`, and asserts the
+outcome is a successful read-only `fsck.fat` command. It skips when dosfstools
+is not installed.
+
+`.github/workflows/platform-check.yml` compiles the whole workspace, including
+test targets, on `windows-latest` and `macos-latest`.
 
 ## Exit codes and interpretation
 

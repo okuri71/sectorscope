@@ -5277,7 +5277,13 @@ impl SectorScopeApp {
                         ui.label(RichText::new(warning.clone()).color(YELLOW));
                     }
                     for blocker in &view.blockers {
-                        ui.label(RichText::new(blocker.clone()).color(ORANGE));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("☐").color(ORANGE));
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(blocker.reason.as_str()).color(ORANGE));
+                                ui.label(RichText::new(blocker.fix.as_str()).small().color(MUTED));
+                            });
+                        });
                     }
                     ui.add_space(4.0);
                     if self.check.use_repair {
@@ -5464,6 +5470,12 @@ fn kv(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
     ui.end_row();
 }
 
+/// One reason a check/repair cannot start, with the action that clears it.
+struct CheckBlocker {
+    reason: String,
+    fix: String,
+}
+
 /// Whether the check/repair buttons may run, separated from egui so mounted
 /// and unmounted platform plans can be tested without a display.
 struct CheckView<'a> {
@@ -5471,7 +5483,7 @@ struct CheckView<'a> {
     plan: Option<&'a fs::CheckPlan>,
     can_run: bool,
     can_repair: bool,
-    blockers: Vec<String>,
+    blockers: Vec<CheckBlocker>,
 }
 
 fn check_view<'a>(
@@ -5489,30 +5501,57 @@ fn check_view<'a>(
     };
     let mut blockers = Vec::new();
     match plan {
-        None => blockers
-            .push("No automated check/repair plan exists for this filesystem.".to_string()),
+        None => blockers.push(CheckBlocker {
+            reason: "No automated check/repair plan exists for this filesystem.".to_string(),
+            fix: "Use raw scan or carving instead.".to_string(),
+        }),
         Some(plan) => {
             if !plan.available {
-                blockers.push(format!(
-                    "Install {} first.",
-                    plan.install_hint.as_deref().unwrap_or("the required tool")
-                ));
+                blockers.push(CheckBlocker {
+                    reason: "The required check tool is not installed.".to_string(),
+                    fix: format!(
+                        "Install {}.",
+                        plan.install_hint.as_deref().unwrap_or("the required tool")
+                    ),
+                });
             }
             if fs_info.mounted {
-                blockers.push("Unmount the filesystem first.".to_string());
+                blockers.push(CheckBlocker {
+                    reason: "The filesystem is mounted.".to_string(),
+                    fix: format!(
+                        "Unmount {} and rescan.",
+                        fs_info
+                            .mountpoints
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("the volume")
+                    ),
+                });
             }
             if running {
-                blockers.push("A check is already running.".to_string());
+                blockers.push(CheckBlocker {
+                    reason: "A check is already running.".to_string(),
+                    fix: "Wait for it to finish.".to_string(),
+                });
             }
             if repair {
                 if plan.read_only {
-                    blockers.push("This filesystem only has a read-only plan.".to_string());
+                    blockers.push(CheckBlocker {
+                        reason: "This filesystem only has a read-only plan.".to_string(),
+                        fix: "Use raw recovery; there is no safe automated repair.".to_string(),
+                    });
                 }
                 if !acknowledge_backup {
-                    blockers.push("Acknowledge that you have a backup.".to_string());
+                    blockers.push(CheckBlocker {
+                        reason: "The backup acknowledgement is unticked.".to_string(),
+                        fix: "Tick the backup checkbox below.".to_string(),
+                    });
                 }
                 if confirmation.trim() != expected {
-                    blockers.push(format!("Type {expected} exactly to confirm."));
+                    blockers.push(CheckBlocker {
+                        reason: "The confirmation does not match.".to_string(),
+                        fix: format!("Type {expected} exactly."),
+                    });
                 }
             }
         }
@@ -5986,11 +6025,11 @@ mod tests {
 
         let pending = check_view(&fs, true, false, false, "", "REPAIR C:");
         assert!(!pending.can_repair);
-        assert!(pending.blockers.iter().any(|b| b.contains("backup")));
+        assert!(pending.blockers.iter().any(|b| b.reason.contains("backup")));
         assert!(pending
             .blockers
             .iter()
-            .any(|b| b.contains("Type REPAIR C:")));
+            .any(|b| b.fix.contains("Type REPAIR C:")));
         let confirmed = check_view(
             &fs,
             true,
@@ -6014,7 +6053,10 @@ mod tests {
         let check = check_view(&fs, false, false, false, "", "REPAIR C:");
         assert!(check.mounted);
         assert!(!check.can_run);
-        assert!(check.blockers.iter().any(|b| b.contains("Unmount")));
+        assert!(check
+            .blockers
+            .iter()
+            .any(|b| b.fix.contains("Unmount C:\\")));
         let repair = check_view(
             &fs,
             true,
@@ -6046,7 +6088,7 @@ mod tests {
         assert!(running
             .blockers
             .iter()
-            .any(|b| b.contains("already running")));
+            .any(|b| b.reason.contains("already running")));
     }
 }
 

@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (113 core tests, 5 display-free GUI tests and 1 CLI test, all passing):
+Current coverage (113 core tests, 5 display-free GUI tests and 2 CLI tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -35,6 +35,7 @@ Current coverage (113 core tests, 5 display-free GUI tests and 1 CLI test, all p
 | Utilities | Windows elevation output parsing (`True`/`False`, case and newline tolerant) |
 | GUI (unit) | synthetic SD and eMMC flash reports produce the expected Health-tab rows; synthetic mounted/unmounted Windows `chkdsk` and macOS `fsck_hfs` plans drive the check/repair button gates and name the failing gate (no display needed) |
 | CLI (unit) | `check` dry-run prints planned `chkdsk`/`fsck_hfs` commands, privilege note and repair hint without executing anything |
+| CLI (integration) | generates a 4 MiB FAT12 image with `mkfs.fat`, runs `check --run --json` and asserts the outcome is a successful read-only `fsck.fat` command; skipped when dosfstools is absent |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
@@ -352,9 +353,9 @@ by `dry_run_previews_platform_plans_without_running_anything`. No Windows/macOS
 host was available, so the platform commands themselves remain unverified.
 
 `.github/workflows/platform-check.yml` runs `cargo check --workspace
---all-targets` on `windows-latest` for every push and pull request. It has not
-run in this offline environment; it exists so the Windows-only branches at
-least have to compile before they reach a release.
+--all-targets` on `windows-latest` and `macos-latest` for every push and pull
+request. It has not run in this offline environment; it exists so the
+platform-only branches at least have to compile before they reach a release.
 
 A real 8 GB SD card in a Realtek `0bda:0129` USB reader was also checked on
 2026-11-29. The CLI and GUI both reported TM/SE08G, manufactured 2014-09,
