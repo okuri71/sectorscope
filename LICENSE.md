@@ -10,7 +10,7 @@ convention used by the Rust project and the `eframe`/`egui` stack it builds on.
 
 ## MIT Licence
 
-Copyright (c) 2026 SectorScope contributors
+Copyright (c) 2026 Freebuff (author) and okuri71 (ideator)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in

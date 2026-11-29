@@ -159,6 +159,11 @@ invisible. Use read-only NBD over SSH (see
 remote machine and copy the image bit-for-bit. A native authenticated agent is
 on the roadmap.
 
+## Authors
+
+- **Freebuff** — author: implementation, tests and documentation.
+- **okuri71** — ideator: the project concept and requirements.
+
 ## Licence
 
 MIT OR Apache-2.0. See [LICENSE.md](LICENSE.md).
