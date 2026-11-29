@@ -1,9 +1,10 @@
-//! Gated in-place re-link for FAT12/16/32, with an undo journal.
+//! Gated in-place re-link for FAT12/16/32 and exFAT, with an undo journal.
 //!
 //! The default repair path remains *export first, restore to a different
 //! disk*. This module adds the opt-in alternative: take a deleted entry from a
-//! verified export, rebuild its FAT chain if the clusters are still free, and
-//! write a fresh root-directory entry pointing at the recovered data.
+//! verified export, rebuild its chain/allocation metadata if the clusters are
+//! still free, and write a fresh root-directory entry (or exFAT entry set)
+//! pointing at the recovered data.
 //!
 //! Nothing here runs by accident:
 //!
@@ -14,9 +15,9 @@
 //! * every sector that will change is copied into a journal before the first
 //!   write, and `undo` restores those before-images byte for byte.
 //!
-//! FAT only for now. exFAT re-link is the next slice: it needs allocation
-//! bitmap edits and entry-set reconstruction, and is reported as unsupported
-//! rather than guessed.
+//! exFAT writes the allocation bitmap, a checksummed `0x85`/`0xC0`/`0xC1`
+//! entry set, and FAT links only for fragmented runs. Other filesystems are
+//! reported as unsupported rather than guessed.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -196,6 +197,18 @@ impl FatTable {
                     self.bytes[index + 3],
                 ]) & 0x0FFF_FFFF
             }
+            FatKind::Exfat => {
+                let index = cluster as usize * 4;
+                if index + 3 >= self.bytes.len() {
+                    return 0;
+                }
+                u32::from_le_bytes([
+                    self.bytes[index],
+                    self.bytes[index + 1],
+                    self.bytes[index + 2],
+                    self.bytes[index + 3],
+                ])
+            }
             _ => 0,
         }
     }
@@ -240,6 +253,14 @@ impl FatTable {
                 self.bytes[index..index + 4].copy_from_slice(&merged.to_le_bytes());
                 true
             }
+            FatKind::Exfat => {
+                let index = cluster as usize * 4;
+                if index + 3 >= self.bytes.len() {
+                    return false;
+                }
+                self.bytes[index..index + 4].copy_from_slice(&value.to_le_bytes());
+                true
+            }
             _ => false,
         }
     }
@@ -249,6 +270,7 @@ impl FatTable {
             FatKind::Fat12 => 0x0FFF,
             FatKind::Fat16 => 0xFFFF,
             FatKind::Fat32 => 0x0FFF_FFFF,
+            FatKind::Exfat => 0xFFFF_FFFF,
             _ => 0,
         }
     }
@@ -277,10 +299,10 @@ pub fn prepare(
     }
     if !matches!(
         plan.fat.kind,
-        FatKind::Fat12 | FatKind::Fat16 | FatKind::Fat32
+        FatKind::Fat12 | FatKind::Fat16 | FatKind::Fat32 | FatKind::Exfat
     ) {
         return Err(RelinkError::Unsupported(format!(
-            "{} re-link is not implemented yet; restore to a fresh filesystem instead",
+            "{} re-link is not implemented; restore to a fresh filesystem instead",
             plan.fat.kind.label()
         )));
     }
@@ -295,6 +317,18 @@ pub fn prepare(
         if file.status == fat::VerifyStatus::Ok {
             verified_paths.insert(file.export_path.clone());
         }
+    }
+
+    if plan.fat.kind == FatKind::Exfat {
+        return prepare_exfat(
+            target,
+            &plan,
+            &report_manifest,
+            manifest_path,
+            journal_path,
+            &tree_path,
+            &verified_paths,
+        );
     }
 
     let info = plan.fat.clone();
@@ -551,6 +585,603 @@ pub fn prepare(
         plan: plan_out,
         writes,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_exfat(
+    target: &TargetInfo,
+    plan: &SalvagePlan,
+    report_manifest: &SalvageReport,
+    manifest_path: &Path,
+    journal_path: Option<&Path>,
+    tree_path: &Path,
+    verified_paths: &HashSet<PathBuf>,
+) -> Result<RelinkPrepared, RelinkError> {
+    let info = plan.fat.clone();
+    let bps = info.bytes_per_sector as u64;
+    if bps == 0 || info.fat_size_sectors == 0 {
+        return Err(RelinkError::Invalid(
+            "the plan has no usable exFAT geometry".to_string(),
+        ));
+    }
+    let fat_offset = info.reserved_sectors as u64 * bps;
+    let fat_len = info.fat_size_sectors as u64 * bps;
+    if fat_len > MAX_FAT_BYTES {
+        return Err(RelinkError::Invalid(format!(
+            "the FAT is {} bytes; refusing to load more than {} MiB",
+            fat_len,
+            MAX_FAT_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let mut file = target.open()?;
+    let mut fat_bytes = vec![0u8; fat_len as usize];
+    read_exact_at(&mut file, &mut fat_bytes, fat_offset)?;
+    let original_fat = fat_bytes.clone();
+    let mut table = FatTable {
+        kind: FatKind::Exfat,
+        bytes: fat_bytes,
+    };
+    let (mut root_bytes, root_clusters) = read_exfat_chain(&mut file, &info, &table, info.root_cluster)?;
+    let systems = exfat_system_entries(&root_bytes);
+    let bitmap_entry = systems
+        .iter()
+        .find(|entry| entry.0 == 1)
+        .ok_or_else(|| RelinkError::Invalid("the exFAT root has no allocation bitmap".to_string()))?;
+    if bitmap_entry.1 < 2 || bitmap_entry.2 == 0 {
+        return Err(RelinkError::Invalid(
+            "the exFAT allocation bitmap is empty".to_string(),
+        ));
+    }
+    let (bitmap_bytes, bitmap_clusters) =
+        read_exfat_stream(&mut file, &info, &table, bitmap_entry.1, bitmap_entry.2)?;
+    let bitmap_contiguous = clusters_contiguous(&bitmap_clusters);
+    if !bitmap_contiguous && bitmap_bytes.len() > info.cluster_size as usize {
+        return Err(RelinkError::Invalid(
+            "the exFAT allocation bitmap is fragmented; re-link is not supported on this volume"
+                .to_string(),
+        ));
+    }
+    let bitmap_needed = (info.cluster_count as usize + 7) / 8;
+    if bitmap_bytes.len() < bitmap_needed {
+        return Err(RelinkError::Invalid(format!(
+            "the allocation bitmap is {} bytes but {} clusters need {} bytes",
+            bitmap_bytes.len(),
+            info.cluster_count,
+            bitmap_needed
+        )));
+    }
+    let upcase: Vec<u16> = match systems.iter().find(|entry| entry.0 == 2) {
+        Some((_, start, length)) if *start >= 2 && *length > 0 => {
+            let (bytes, _) =
+                read_exfat_stream(&mut file, &info, &table, *start, (*length).min(256 * 1024))?;
+            bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut used_names = exfat_dir_names(&root_bytes);
+
+    let mut bitmap = bitmap_bytes.clone();
+    let mut entries = Vec::new();
+    let mut dir_writes: Vec<WriteOp> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut blockers = Vec::new();
+    let mut notes = vec![
+        "Only the exFAT allocation bitmap, the entry set and (when fragmented) the FAT chain are written; file data is never touched."
+            .to_string(),
+        "exFAT keeps the original UTF-16 name, unlike the FAT 8.3 fallback.".to_string(),
+    ];
+    if upcase.is_empty() {
+        warnings.push(
+            "the up-case table is missing; the name hash assumes ASCII case folding".to_string(),
+        );
+    }
+
+    for entry in plan.entries.iter() {
+        if entry.kind != fat::EntryKind::Deleted {
+            continue;
+        }
+        if !matches!(entry.state, EntryState::Ready | EntryState::Partial) {
+            continue;
+        }
+        if entry.recoverable_size == 0 || entry.runs.is_empty() {
+            continue;
+        }
+        let Some(report_file) = report_manifest.files.iter().find(|file| file.id == entry.id) else {
+            blockers.push(format!(
+                "{}: the manifest has no exported copy for this entry",
+                entry.path
+            ));
+            continue;
+        };
+        if !verified_paths.contains(&report_file.export_path) {
+            blockers.push(format!(
+                "{}: the exported copy did not verify, so it cannot be re-linked",
+                entry.path
+            ));
+            continue;
+        }
+        if entry.recoverable_size > u64::MAX / 2 {
+            blockers.push(format!("{}: implausible file size", entry.path));
+            continue;
+        }
+        let size = entry.recoverable_size;
+        let capacity: u64 = entry
+            .runs
+            .iter()
+            .map(|run| run.count as u64 * info.cluster_size as u64)
+            .sum();
+        if capacity < size {
+            blockers.push(format!(
+                "{}: the recorded runs hold {} bytes but the file needs {}",
+                entry.path, capacity, size
+            ));
+            continue;
+        }
+        let sequence = expand_runs(&entry.runs);
+        if sequence.len() > MAX_CHAIN {
+            blockers.push(format!(
+                "{}: the recorded chain is longer than {MAX_CHAIN} clusters",
+                entry.path
+            ));
+            continue;
+        }
+        let mut ok = true;
+        for cluster in &sequence {
+            if *cluster < 2 || *cluster as u64 >= info.cluster_count as u64 + 2 {
+                blockers.push(format!(
+                    "{}: cluster {cluster} is outside the data region",
+                    entry.path
+                ));
+                ok = false;
+                break;
+            }
+            let index = (*cluster - 2) as usize;
+            let allocated = bitmap
+                .get(index / 8)
+                .map(|byte| byte & (1 << (index % 8)) != 0)
+                .unwrap_or(false);
+            // A deleted entry may still have its allocation marked when the
+            // deletion only removed the directory set. `ready` already proves
+            // that no live file claims these clusters; `partial` must be free.
+            if allocated && entry.state != EntryState::Ready {
+                blockers.push(format!(
+                    "{}: cluster {cluster} is still marked allocated",
+                    entry.path
+                ));
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        let name = unique_exfat_name(&entry.name, &mut used_names);
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let needed = 2 + units.len().div_ceil(15).max(1);
+        let Some(slots) = find_exfat_slots(&root_bytes, &root_clusters, &info, needed) else {
+            blockers.push(format!(
+                "{}: the root directory has no {}-slot free run",
+                entry.path, needed
+            ));
+            continue;
+        };
+        occupy_exfat_slots(&mut root_bytes, &root_clusters, &info, &slots);
+        let no_fat_chain = sequence.windows(2).all(|pair| pair[1] == pair[0] + 1);
+        let set = build_exfat_set(&units, sequence[0], size, no_fat_chain, &upcase);
+        for cluster in &sequence {
+            let index = (*cluster - 2) as usize;
+            if let Some(byte) = bitmap.get_mut(index / 8) {
+                *byte |= 1 << (index % 8);
+            }
+        }
+        if !no_fat_chain {
+            let mut valid = true;
+            for (index, cluster) in sequence.iter().enumerate() {
+                let expected = sequence.get(index + 1).copied().unwrap_or(table.eoc());
+                if !table.set(*cluster, expected) {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                blockers.push(format!("{}: cannot write the exFAT chain", entry.path));
+                continue;
+            }
+        }
+        dir_writes.push(WriteOp {
+            offset: slots[0],
+            bytes: set,
+            reason: format!("{name}: new exFAT directory entry set"),
+        });
+        entries.push(RelinkEntry {
+            id: entry.id,
+            original_path: entry.path.clone(),
+            new_name: name,
+            size,
+            state: entry.state,
+            runs: entry.runs.clone(),
+            directory_offset: slots[0],
+            fat_links: if no_fat_chain {
+                0
+            } else {
+                sequence.len() as u64
+            },
+        });
+        if entry.state == EntryState::Partial {
+            warnings.push(format!(
+                "{}: only the recoverable prefix is re-linked; the file will be truncated",
+                entry.path
+            ));
+        }
+    }
+
+    if entries.is_empty() {
+        blockers.push("no deleted exFAT entries can be re-linked".to_string());
+    }
+
+    let mut writes: Vec<WriteOp> = Vec::new();
+    let bitmap_base = info.cluster_offset(bitmap_entry.1).ok_or_else(|| {
+        RelinkError::Invalid("the allocation bitmap cluster is out of range".to_string())
+    })?;
+    for (sector, chunk) in bitmap.chunks(bps as usize).enumerate() {
+        let start = sector * bps as usize;
+        let end = start + chunk.len();
+        if bitmap_bytes.get(start..end) != Some(chunk) {
+            writes.push(WriteOp {
+                offset: bitmap_base + start as u64,
+                bytes: chunk.to_vec(),
+                reason: "exFAT allocation bitmap update".to_string(),
+            });
+        }
+    }
+    for (sector, chunk) in table.bytes.chunks(bps as usize).enumerate() {
+        let start = sector * bps as usize;
+        let end = start + chunk.len();
+        if original_fat.get(start..end) != Some(chunk) {
+            writes.push(WriteOp {
+                offset: fat_offset + start as u64,
+                bytes: chunk.to_vec(),
+                reason: "exFAT FAT chain update".to_string(),
+            });
+        }
+    }
+    writes.extend(dir_writes);
+
+    let journal_path = journal_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            manifest_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(JOURNAL_NAME)
+        });
+
+    let plan_out = RelinkPlan {
+        schema: REPORT_SCHEMA,
+        tool_version: crate::VERSION.to_string(),
+        generated_at: util::now_rfc3339(),
+        target: target.clone(),
+        source_size: plan.target.size_bytes,
+        manifest_path: manifest_path.to_path_buf(),
+        tree_path: tree_path.to_path_buf(),
+        journal_path,
+        filesystem: info,
+        entries,
+        writes: writes
+            .iter()
+            .map(|write| PlannedWrite {
+                offset: write.offset,
+                length: write.bytes.len() as u64,
+                reason: write.reason.clone(),
+            })
+            .collect(),
+        blockers,
+        warnings,
+        notes: std::mem::take(&mut notes),
+    };
+    Ok(RelinkPrepared {
+        plan: plan_out,
+        writes,
+    })
+}
+
+fn occupy_exfat_slots(
+    root: &mut [u8],
+    clusters: &[u32],
+    info: &FatInfo,
+    slots: &[u64],
+) {
+    let per_cluster = info.cluster_size as usize / 32;
+    for slot in slots {
+        for (cluster_index, cluster) in clusters.iter().enumerate() {
+            if let Some(base) = info.cluster_offset(*cluster) {
+                let end = base + info.cluster_size as u64;
+                if *slot >= base && *slot < end {
+                    let index = cluster_index * per_cluster + ((*slot - base) / 32) as usize;
+                    if index * 32 < root.len() {
+                        root[index * 32] = 0xFE;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn read_cluster(file: &mut File, info: &FatInfo, cluster: u32) -> io::Result<Vec<u8>> {
+    let offset = info
+        .cluster_offset(cluster)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cluster out of range"))?;
+    let mut bytes = vec![0u8; info.cluster_size as usize];
+    read_exact_at(file, &mut bytes, offset)?;
+    Ok(bytes)
+}
+
+fn read_exfat_chain(
+    file: &mut File,
+    info: &FatInfo,
+    table: &FatTable,
+    start: u32,
+) -> io::Result<(Vec<u8>, Vec<u32>)> {
+    let mut bytes = Vec::new();
+    let mut clusters = Vec::new();
+    let mut cluster = start;
+    let mut seen = HashSet::new();
+    while cluster >= 2 && seen.insert(cluster) && clusters.len() < MAX_CHAIN {
+        let data = read_cluster(file, info, cluster)?;
+        bytes.extend_from_slice(&data);
+        clusters.push(cluster);
+        if bytes.len() as u64 > 64 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "exFAT root directory is implausibly large",
+            ));
+        }
+        let next = table.get(cluster);
+        if next < 2 || next >= 0xFFFF_FFF8 {
+            break;
+        }
+        cluster = next;
+    }
+    Ok((bytes, clusters))
+}
+
+fn read_exfat_stream(
+    file: &mut File,
+    info: &FatInfo,
+    table: &FatTable,
+    start: u32,
+    length: u64,
+) -> io::Result<(Vec<u8>, Vec<u32>)> {
+    if length == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let cluster_size = info.cluster_size as u64;
+    let mut bytes = Vec::with_capacity(length as usize);
+    let mut clusters = Vec::new();
+    let mut cluster = start;
+    let mut seen = HashSet::new();
+    while (bytes.len() as u64) < length && cluster >= 2 && seen.insert(cluster) {
+        let data = read_cluster(file, info, cluster)?;
+        let take = ((length - bytes.len() as u64).min(data.len() as u64)) as usize;
+        bytes.extend_from_slice(&data[..take]);
+        clusters.push(cluster);
+        let next = table.get(cluster);
+        if next < 2 || next >= 0xFFFF_FFF8 {
+            break;
+        }
+        cluster = next;
+    }
+    if (bytes.len() as u64) < length {
+        // System files are normally contiguous even when the FAT chain is not
+        // populated; read the remaining bytes from consecutive clusters.
+        bytes.clear();
+        clusters.clear();
+        let mut offset = info
+            .cluster_offset(start)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cluster out of range"))?;
+        let mut remaining = length;
+        let mut cluster = start;
+        while remaining > 0 {
+            let mut data = vec![0u8; info.cluster_size as usize];
+            read_exact_at(file, &mut data, offset)?;
+            let take = (remaining.min(cluster_size)) as usize;
+            bytes.extend_from_slice(&data[..take]);
+            clusters.push(cluster);
+            remaining -= take as u64;
+            offset += cluster_size;
+            cluster += 1;
+        }
+    }
+    Ok((bytes, clusters))
+}
+
+fn clusters_contiguous(clusters: &[u32]) -> bool {
+    clusters.windows(2).all(|pair| pair[1] == pair[0] + 1)
+}
+
+fn exfat_system_entries(root: &[u8]) -> Vec<(u8, u32, u64)> {
+    let mut found = Vec::new();
+    let mut index = 0usize;
+    let total = root.len() / 32;
+    while index < total {
+        let entry = &root[index * 32..index * 32 + 32];
+        let first = entry[0];
+        if first == 0x00 {
+            break;
+        }
+        let kind = first & 0x7F;
+        match kind {
+            0x01 | 0x02 => {
+                found.push((kind, u32_at(entry, 20), u64_at(entry, 24)));
+                index += 1;
+            }
+            0x05 => {
+                index += 1 + entry[1] as usize;
+            }
+            _ => index += 1,
+        }
+    }
+    found
+}
+
+fn exfat_dir_names(root: &[u8]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let total = root.len() / 32;
+    let mut index = 0usize;
+    while index < total {
+        let entry = &root[index * 32..index * 32 + 32];
+        if entry[0] == 0x00 {
+            break;
+        }
+        if entry[0] & 0x7F != 0x05 || entry[0] & 0x80 == 0 {
+            index += if entry[0] & 0x7F == 0x85 {
+                1 + entry[1] as usize
+            } else {
+                1
+            };
+            continue;
+        }
+        let count = entry[1] as usize;
+        let end = (index + 1 + count).min(total);
+        let mut units = Vec::new();
+        for secondary in root[(index + 1) * 32..end * 32].chunks_exact(32) {
+            if secondary[0] & 0x7F == 0xC1 {
+                for unit in 0..15 {
+                    let value =
+                        u16::from_le_bytes([secondary[2 + unit * 2], secondary[3 + unit * 2]]);
+                    if value == 0 {
+                        break;
+                    }
+                    units.push(value);
+                }
+            }
+        }
+        let name = String::from_utf16_lossy(&units);
+        if !name.is_empty() {
+            names.insert(name.to_lowercase());
+        }
+        index = end.max(index + 1);
+    }
+    names
+}
+
+fn unique_exfat_name(original: &str, used: &mut HashSet<String>) -> String {
+    let mut base: String = original.chars().take(200).collect();
+    if base.is_empty() {
+        base = "RECOVERED.BIN".to_string();
+    }
+    for counter in 0..100u32 {
+        let candidate = if counter == 0 {
+            base.clone()
+        } else {
+            let (stem, extension) = match base.rsplit_once('.') {
+                Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+                _ => (base.as_str(), None),
+            };
+            match extension {
+                Some(extension) => format!("{stem}~{counter}.{extension}"),
+                None => format!("{base}~{counter}"),
+            }
+        };
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn find_exfat_slots(
+    root: &[u8],
+    clusters: &[u32],
+    info: &FatInfo,
+    count: usize,
+) -> Option<Vec<u64>> {
+    let per_cluster = info.cluster_size as usize / 32;
+    for (cluster_index, cluster) in clusters.iter().enumerate() {
+        let start = cluster_index * per_cluster * 32;
+        let end = (start + per_cluster * 32).min(root.len());
+        if end <= start {
+            continue;
+        }
+        let cluster_bytes = &root[start..end];
+        let entries = cluster_bytes.len() / 32;
+        for index in 0..entries {
+            if index + count > entries {
+                break;
+            }
+            let free = (0..count).all(|offset| cluster_bytes[(index + offset) * 32] == 0x00);
+            if free {
+                let base = info.cluster_offset(*cluster)?;
+                return Some(
+                    (0..count)
+                        .map(|offset| base + ((index + offset) * 32) as u64)
+                        .collect(),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn build_exfat_set(
+    units: &[u16],
+    first_cluster: u32,
+    size: u64,
+    no_fat_chain: bool,
+    upcase: &[u16],
+) -> Vec<u8> {
+    let name_entries = units.len().div_ceil(15).max(1);
+    let count = 2 + name_entries;
+    let mut set = vec![0u8; count * 32];
+    set[0] = 0x85;
+    set[1] = (1 + name_entries) as u8;
+    set[4..6].copy_from_slice(&0x20u16.to_le_bytes());
+
+    let stream = &mut set[32..64];
+    stream[0] = 0xC0;
+    stream[1] = if no_fat_chain { 0x02 } else { 0x01 };
+    stream[3] = units.len().min(255) as u8;
+    stream[4..6].copy_from_slice(&exfat_name_hash(units, upcase).to_le_bytes());
+    stream[8..16].copy_from_slice(&size.to_le_bytes());
+    stream[20..24].copy_from_slice(&first_cluster.to_le_bytes());
+    stream[24..32].copy_from_slice(&size.to_le_bytes());
+
+    for (chunk_index, chunk) in units.chunks(15).enumerate() {
+        let entry = &mut set[(2 + chunk_index) * 32..(3 + chunk_index) * 32];
+        entry[0] = 0xC1;
+        entry[1] = chunk.len() as u8;
+        for (unit, value) in chunk.iter().enumerate() {
+            entry[2 + unit * 2..4 + unit * 2].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let checksum = exfat_set_checksum(&set);
+    set[2..4].copy_from_slice(&checksum.to_le_bytes());
+    set
+}
+
+fn exfat_set_checksum(set: &[u8]) -> u16 {
+    let mut checksum: u16 = 0;
+    for (index, byte) in set.iter().enumerate() {
+        if index == 2 || index == 3 {
+            continue;
+        }
+        checksum = checksum.rotate_right(1).wrapping_add(*byte as u16);
+    }
+    checksum
+}
+
+fn exfat_name_hash(units: &[u16], upcase: &[u16]) -> u16 {
+    let mut hash: u16 = 0;
+    for unit in units {
+        let folded = upcase.get(*unit as usize).copied().unwrap_or(*unit);
+        hash = hash.rotate_right(1).wrapping_add(folded);
+    }
+    hash
 }
 
 /// Apply a prepared plan. Every touched sector is journaled first.
@@ -892,6 +1523,28 @@ fn expand_runs(runs: &[ClusterRun]) -> Vec<u32> {
     clusters
 }
 
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -993,6 +1646,10 @@ mod tests {
     const ROOT_ENTRIES: usize = 32;
     const FIRST_DATA: usize = RESERVED + FATS * FAT_SIZE + ROOT_ENTRIES * 32 / SECTOR;
 
+    fn set_u64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
     fn set_u16(bytes: &mut [u8], offset: usize, value: u16) {
         bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
     }
@@ -1090,6 +1747,159 @@ mod tests {
 
     fn confirmation(path: &Path) -> String {
         format!("REPAIR {}", path.display())
+    }
+
+    const EX_SECTOR: usize = 512;
+    const EX_TOTAL: usize = 2048;
+    const EX_SPC: usize = 8;
+    const EX_FAT_OFF: usize = 1;
+    const EX_HEAP: usize = 32;
+    const EX_CLUSTERS: u32 = 100;
+    const EX_ROOT: u32 = 2;
+    const EX_BITMAP: u32 = 3;
+    const EX_GONE: u32 = 5;
+
+    fn exfat_offset(cluster: u32) -> usize {
+        (EX_HEAP + (cluster as usize - 2) * EX_SPC) * EX_SECTOR
+    }
+
+    fn exfat_set(image: &mut [u8], cluster: u32, value: u32) {
+        set_u32(image, EX_FAT_OFF * EX_SECTOR + cluster as usize * 4, value);
+    }
+
+    fn exfat_deleted_set(root: &mut [u8], pos: &mut usize, name: &str, cluster: u32, size: u64) {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut primary = [0u8; 32];
+        primary[0] = 0x05;
+        primary[1] = (1 + units.len().div_ceil(15)) as u8;
+        set_u16(&mut primary, 4, 0x20);
+        root[*pos..*pos + 32].copy_from_slice(&primary);
+        *pos += 32;
+
+        let mut stream = [0u8; 32];
+        stream[0] = 0x40;
+        stream[1] = 0x02; // NoFatChain
+        stream[3] = units.len() as u8;
+        set_u64(&mut stream, 8, size);
+        set_u32(&mut stream, 20, cluster);
+        set_u64(&mut stream, 24, size);
+        root[*pos..*pos + 32].copy_from_slice(&stream);
+        *pos += 32;
+
+        for chunk in units.chunks(15) {
+            let mut entry = [0u8; 32];
+            entry[0] = 0x41;
+            entry[1] = chunk.len() as u8;
+            for (unit, value) in chunk.iter().enumerate() {
+                entry[2 + unit * 2..4 + unit * 2].copy_from_slice(&value.to_le_bytes());
+            }
+            root[*pos..*pos + 32].copy_from_slice(&entry);
+            *pos += 32;
+        }
+    }
+
+    fn build_exfat(path: &Path) -> Vec<u8> {
+        let mut image = vec![0u8; EX_TOTAL * EX_SECTOR];
+        image[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        image[3..11].copy_from_slice(b"EXFAT   ");
+        set_u64(&mut image, 64, 0);
+        set_u64(&mut image, 72, EX_TOTAL as u64);
+        set_u32(&mut image, 80, EX_FAT_OFF as u32);
+        set_u32(&mut image, 84, 1);
+        set_u32(&mut image, 88, EX_HEAP as u32);
+        set_u32(&mut image, 92, EX_CLUSTERS);
+        set_u32(&mut image, 96, EX_ROOT);
+        set_u32(&mut image, 100, 0x1234_5678);
+        set_u16(&mut image, 104, 0x0100);
+        image[108] = 9;
+        image[109] = 3;
+        image[110] = 1;
+        image[111] = 0x80;
+        image[112] = 5;
+        image[510] = 0x55;
+        image[511] = 0xAA;
+
+        let eoc = 0xFFFF_FFFFu32;
+        exfat_set(&mut image, EX_ROOT, eoc);
+        exfat_set(&mut image, EX_BITMAP, eoc);
+        exfat_set(&mut image, EX_GONE, eoc);
+
+        let bitmap_len = (EX_CLUSTERS as usize).div_ceil(8);
+        let mut bitmap = vec![0u8; bitmap_len];
+        for cluster in [EX_ROOT, EX_BITMAP, EX_GONE] {
+            let index = (cluster - 2) as usize;
+            bitmap[index / 8] |= 1 << (index % 8);
+        }
+        let offset = exfat_offset(EX_BITMAP);
+        image[offset..offset + bitmap_len].copy_from_slice(&bitmap);
+
+        let mut root = vec![0u8; EX_SPC * EX_SECTOR];
+        let mut pos = 0usize;
+        let label: Vec<u16> = "SYNTH".encode_utf16().collect();
+        let mut label_entry = [0u8; 32];
+        label_entry[0] = 0x83;
+        label_entry[1] = label.len() as u8;
+        for (index, value) in label.iter().enumerate() {
+            label_entry[2 + index * 2..4 + index * 2].copy_from_slice(&value.to_le_bytes());
+        }
+        root[pos..pos + 32].copy_from_slice(&label_entry);
+        pos += 32;
+
+        let mut bitmap_entry = [0u8; 32];
+        bitmap_entry[0] = 0x81;
+        set_u32(&mut bitmap_entry, 20, EX_BITMAP);
+        set_u64(&mut bitmap_entry, 24, bitmap_len as u64);
+        root[pos..pos + 32].copy_from_slice(&bitmap_entry);
+        pos += 32;
+
+        exfat_deleted_set(&mut root, &mut pos, "GONE.BIN", EX_GONE, 700);
+        root[pos..pos + 32].fill(0);
+
+        let offset = exfat_offset(EX_ROOT);
+        image[offset..offset + root.len()].copy_from_slice(&root);
+        let offset = exfat_offset(EX_GONE);
+        image[offset..offset + 700].fill(0xAB);
+        std::fs::write(path, &image).unwrap();
+        image
+    }
+
+    #[test]
+    fn exfat_relink_writes_entry_set_and_undoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("exfat.img");
+        let original = build_exfat(&source);
+        let destination = dir.path().join("out");
+        let (_, report) = salvage(&source, &destination);
+        let target = crate::device::inspect_target(&source).unwrap();
+
+        let prepared = prepare(&target, &report.manifest_path, None).unwrap();
+        assert_eq!(prepared.plan.entries.len(), 1);
+        assert_eq!(prepared.plan.entries[0].new_name, "GONE.BIN");
+        assert_eq!(prepared.plan.entries[0].size, 700);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+
+        let applied = apply(
+            &target,
+            &prepared,
+            &ApplyOptions {
+                backup_ack: true,
+                confirmation: confirmation(&source),
+            },
+        )
+        .unwrap();
+        assert_eq!(applied.files_relinked, 1);
+
+        let changed = std::fs::read(&source).unwrap();
+        let slot = prepared.plan.entries[0].directory_offset as usize;
+        assert_eq!(changed[slot], 0x85);
+        assert_eq!(changed[slot + 1], 2);
+        let set = &changed[slot..slot + 96];
+        let stored = u16::from_le_bytes([set[2], set[3]]);
+        assert_eq!(stored, exfat_set_checksum(set), "the entry-set checksum must be valid");
+        assert_eq!(set[64], 0xC1);
+
+        undo(&target, &prepared.plan.journal_path).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), original);
     }
 
     #[test]

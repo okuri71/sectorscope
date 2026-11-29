@@ -21,10 +21,11 @@ sectorscope/
 │   │       ├── space.rs       # export space preflight and blockers
 │   │       ├── image.rs       # offset-preserving imaging, map, resume, rate limit
 │   │       ├── fat.rs         # FAT12/16/32 + exFAT parser, salvage plan, verified export
+│   │       ├── flash.rs       # USB/SD identity, SD CID age, bridge-passed wear
 │   │       ├── ext4.rs        # ext2/3/4 inode, extent, block-map and orphan preview
 │   │       ├── ntfs.rs        # NTFS MFT, runlist, index and deleted-record reader
 │   │       ├── salvage.rs     # boot-region detection + shared plan/export dispatch
-│   │       ├── relink.rs      # gated in-place FAT re-link + sector undo journal
+│   │       ├── relink.rs      # gated in-place FAT/exFAT re-link + sector undo journal
 │   │       ├── impact.rs      # bad/slow media ranges → named files
 │   │       ├── partition.rs   # read-only MBR/GPT/extended-chain forensics
 │   │       ├── evidence.rs    # checksummed evidence bundles + README/index
@@ -157,15 +158,15 @@ multi-hour export resumable: verified files are skipped on the next run.
 ```
 verified manifest + plan            apply (only behind every gate)
   candidates: ready/partial            capture touched sectors in journal
-  free or intact FAT chain             write root entry + FAT sectors
-  free root slot, 8.3 name             read every write back
+  free/intact chain, free root slot    write entry (+ bitmap/FAT for exFAT)
+  FAT: 8.3 name; exFAT: UTF-16 set     read every write back
   dry-run byte plan ─────────────►     undo: restore before-images
 ```
 
 `relink` never re-scans for names: the file list and runs come from the
-verified export. Reading FAT/root metadata only chooses free slots and checks
-allocation ownership. `undo` reads the journal, verifies each sector CRC32 and
-writes the original bytes back.
+verified export. Reading FAT/root metadata (and the exFAT allocation bitmap)
+only chooses free slots and checks allocation ownership. `undo` reads the
+journal, verifies each sector CRC32 and writes the original bytes back.
 
 ## Data flow: forensics
 

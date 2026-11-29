@@ -10,6 +10,7 @@ use sectorscope_core::carve::{self, FileKind, RecoveryOptions};
 use sectorscope_core::device::{self, TargetInfo};
 use sectorscope_core::evidence::{self, EvidenceKind, EvidenceSource};
 use sectorscope_core::fat::{self, EntryState, FatKind, SalvageOptions};
+use sectorscope_core::flash::{self, FlashHealth};
 use sectorscope_core::fs::{self, RepairAuthority};
 use sectorscope_core::hex::{self, FindReport, FindRequest, HexDump, HexRequest, HexRow};
 use sectorscope_core::history;
@@ -58,6 +59,13 @@ enum Commands {
         /// Do not append results to the trend history
         #[arg(long)]
         no_history: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report USB/SD flash identity, age and wear telemetry
+    Flash {
+        /// Check only this target instead of every physical drive
+        target: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -412,6 +420,7 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             no_history,
             json,
         } => cmd_health(target.as_deref(), !no_history, json),
+        Commands::Flash { target, json } => cmd_flash(target.as_deref(), json),
         Commands::Info {
             target,
             json,
@@ -794,6 +803,110 @@ fn cmd_health(target_path: Option<&str>, record_history: bool, json: bool) -> Re
         .iter()
         .any(|(_, _, health)| health.grade >= HealthGrade::Warning);
     Ok(if any_attention { 1 } else { 0 })
+}
+
+fn cmd_flash(target_path: Option<&str>, json: bool) -> Result<i32> {
+    let targets = match target_path {
+        Some(path) => vec![inspect(path)?],
+        None => device::physical_targets().context("enumerating physical drives")?,
+    };
+    if targets.is_empty() {
+        if json {
+            println!("[]");
+        } else {
+            println!("No physical drives found.");
+        }
+        return Ok(1);
+    }
+    let reports: Vec<FlashHealth> = targets.iter().map(flash::inspect).collect();
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        if reports.iter().any(|report| report.is_flash) && !util::is_root() {
+            println!("Note: SMART needs root when the bridge supports it; identity data does not.\n");
+        }
+        println!(
+            "{:<8} {:<9} {:<9} {:<10} {:>7}  {}",
+            "NAME", "TRANSPORT", "GRADE", "CARD", "AGE", "SUMMARY"
+        );
+        for report in &reports {
+            let card = report
+                .sd
+                .as_ref()
+                .map(|card| card.product.clone())
+                .unwrap_or_else(|| "-".to_string());
+            let age = report
+                .sd
+                .as_ref()
+                .and_then(|card| card.age_years)
+                .map(|years| format!("{years:.1}y"))
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "{:<8} {:<9} {:<9} {:<10} {:>7}  {}",
+                report.target.name,
+                report.transport,
+                report.health.grade.label(),
+                truncate(&card, 10),
+                age,
+                report.health.summary
+            );
+        }
+
+        for report in &reports {
+            if !report.is_flash {
+                continue;
+            }
+            println!("\n{} ({}, {}):", report.target.name, report.block_device, report.transport);
+            println!(
+                "  Capacity:     {}",
+                util::human_bytes(report.capacity_bytes)
+            );
+            if let Some(card) = &report.sd {
+                println!(
+                    "  SD card:      {} {} (serial {:08x}, manufacturer 0x{:02x})",
+                    card.oem_id, card.product, card.serial, card.manufacturer_id
+                );
+                if let Some(date) = &card.manufacture_date {
+                    println!("  Manufactured: {date}");
+                }
+            }
+            if let Some(model) = &report.target.model {
+                println!("  Model:        {model}");
+            }
+            if let Some(serial) = &report.target.serial {
+                println!("  Serial:       {serial}");
+            }
+            if report.smart.available {
+                if let Some(used) = report.smart.nvme_percentage_used {
+                    println!("  Wear used:    {used}%");
+                }
+                if let Some(errors) = report.smart.nvme_media_errors {
+                    println!("  Media errors: {errors}");
+                }
+                if let Some(written) = report.smart.total_bytes_written {
+                    println!("  Written:      {}", util::human_bytes(written));
+                }
+            } else {
+                println!(
+                    "  Wear:         unavailable ({})",
+                    report.smart.error.as_deref().unwrap_or("no SMART through this bridge")
+                );
+            }
+            println!("  Age note:     {}", report.health.calendar_age_note);
+            for reason in &report.health.reasons {
+                println!("  - {reason}");
+            }
+            for note in &report.notes {
+                println!("  · {note}");
+            }
+        }
+    }
+
+    let attention = reports
+        .iter()
+        .any(|report| report.health.grade >= HealthGrade::Warning);
+    Ok(if attention { 1 } else { 0 })
 }
 
 fn truncate(value: &str, max_chars: usize) -> String {

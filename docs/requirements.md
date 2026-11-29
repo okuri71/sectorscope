@@ -36,7 +36,7 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 27 | State the space needed before exporting/recovering | Done | `core/space.rs` line-by-line estimate, 5% margin, shortfall, FAT32 4 GiB blocker. `image` and `salvage` both enforce an exact preflight with exit 3 before writing |
 | 28 | Work from an image, not the failing drive | Done | `core/image.rs`; `sectorscope-cli image`; crash-safe map, resume, fast skip, rate limit; see `image.md` |
 | 29 | Export the directory structure for reading before fixing | Done (FAT/exFAT/ext/NTFS) | `salvage::plan` dispatches to `core/fat.rs`, `core/ext4.rs` or `core/ntfs.rs`; shared plan/export/verify; `live/`, `deleted/`, `lost+found/`; tree + manifest JSON; see `fat-salvage.md` |
-| 30 | Fix using the exported data, never the damaged volume | Done (FAT re-link) | `core/relink.rs` builds the in-place fix from the verified plan/manifest, never by re-scanning for names; exFAT re-link is the next slice |
+| 30 | Fix using the exported data, never the damaged volume | Done (FAT/exFAT re-link) | `core/relink.rs` builds the in-place fix from the verified plan/manifest, never by re-scanning for names |
 | 31 | Recover deleted and orphaned FAT entries | Done | Deleted `0xE5` entries, VFAT LFN, fragmented chains, lost chains, overwritten/partial states |
 | 32 | Crash-safe, resumable export | Done | Per-file `.part` + `fsync` + rename, CRC32 read-back, atomic manifest checkpoints, verified-file skip |
 | 33 | Find text/strings in raw bytes | Done | `hex::find` bounded literal or printable-run search; CLI `hex --find`/`--strings`; GUI finder with jump-to-offset |
@@ -48,7 +48,8 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 39 | exFAT directory salvage | Done | `core/fat.rs` parses exFAT boot geometry, entry sets, UTF-16 names, `NoFatChain` and FAT-chained files, deleted entries and the allocation bitmap; same plan/export/verify/impact pipeline |
 | 40 | ext2/3/4 directory salvage | Done (live + orphan preview) | `core/ext4.rs` reads the superblock, group descriptors and inode table, converts extent trees and legacy block maps to block runs, preserves sparse holes and unwritten extents, and previews unlinked inodes with block-bitmap states; `core/salvage.rs` detects the format; same export/verify/impact pipeline |
 | 41 | NTFS preview and export | Done (preview) | `core/ntfs.rs` parses the boot sector, MFT fixups, `$DATA` runlists and `$INDEX_ROOT`/`$INDEX_ALLOCATION` directories; deleted records are previewed from the MFT with `$Bitmap`-based states; resident and encrypted streams are reported, not guessed |
-| 42 | Re-link in place (FAT/exFAT) + undo | Partial (FAT12/16/32) | `core/relink.rs`: dry-run plan from the verified manifest, undo journal of every touched sector, root entry + FAT chain only, behind unmounted/root/backup/exact-`REPAIR` gates; `sectorscope-cli relink` and `undo`; see `relink.md`. exFAT is the next slice |
+| 42 | Re-link in place (FAT/exFAT) + undo | Done | `core/relink.rs`: dry-run plan from the verified manifest, undo journal of every touched sector, root entry + FAT chain (FAT) or entry set + allocation bitmap/FAT links (exFAT), behind unmounted/root/backup/exact-`REPAIR` gates; `sectorscope-cli relink`/`undo`; GUI **Re-link in place** card; see `relink.md` |
+| 43 | Flash-media health (USB/SD wear and age) | Done (best effort) | `core/flash.rs` reads SD CID identity/manufacture date, USB bridge strings, capacity and SMART wear counters when available; CLI `flash`; GUI **Health** tab; missing SMART is reported as a bridge limitation |
 
 ## Notes on the honest gaps
 

@@ -14,6 +14,7 @@ pub mod device;
 pub mod evidence;
 pub mod ext4;
 pub mod fat;
+pub mod flash;
 pub mod fs;
 pub mod hex;
 pub mod history;

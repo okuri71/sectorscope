@@ -1,30 +1,36 @@
-# In-place re-link (FAT) and undo
+# In-place re-link (FAT/exFAT) and undo
 
 The recommended repair is still **export first, restore to a different disk**.
-`relink` is the opt-in alternative for a deleted FAT12/16/32 entry whose data
-is still on the volume and whose clusters were not reused: it points a new
-root-directory entry at the recovered data and rebuilds the FAT chain when the
-clusters are free.
+`relink` is the opt-in alternative for a deleted FAT12/16/32 or exFAT entry
+whose data is still on the volume and whose clusters were not reused: it points
+a new root-directory entry at the recovered data and rebuilds the allocation
+metadata when the clusters are free.
 
 Nothing is written until the plan is shown and every gate is satisfied.
 
 ```
 verify export → build plan (read-only) → journal every touched sector
-      → write root entry + FAT chain → read back → undo available
+      → write root entry (+ allocation metadata) → read back → undo available
 ```
 
 ## What it changes — and what it never touches
 
-- **Writes:** one 32-byte root-directory entry per re-linked file, and the FAT
-  sectors needed to rebuild its chain.
+- **FAT writes:** one 32-byte root-directory entry per re-linked file, and the
+  FAT sectors needed to rebuild its chain.
+- **exFAT writes:** the allocation-bitmap sectors for every cluster the file
+  uses, a `0x85`/`0xC0`/`0xC1` entry set in the root directory, and FAT links
+  only when the recovered runs are not contiguous (`NoFatChain` is set for a
+  contiguous file). The set checksum and the UTF-16 name hash from the volume's
+  up-case table are written as exFAT requires.
 - **Never writes:** file data clusters, the boot sector, or any other directory.
 - **Never re-scans for names.** The file list comes from the verified export
-  plan and manifest. Reading the FAT and root directory to find free clusters
-  and a free slot is allocation bookkeeping, not a recovery scan.
+  plan and manifest. Reading the FAT, root directory and allocation bitmap to
+  find free clusters and a free slot is allocation bookkeeping, not a recovery
+  scan.
 - **Root directory only.** The original nested path is not rebuilt; the file
-  reappears in the root with a short 8.3 name.
-- **Short names only.** Long names are truncated to 8.3 for the re-link; the
-  verified export keeps the original name.
+  reappears in the root.
+- **Names:** FAT uses an 8.3 short name (the original long name stays in the
+  export). exFAT keeps the full UTF-16 name, with `~1` suffixes on collisions.
 
 ## Gates
 
@@ -86,17 +92,36 @@ The journal is written through `.part` + `fsync` + atomic rename. `undo`
 verifies each payload's CRC32 and refuses to write a damaged entry. It does
 not delete the journal; keep it until the restored files have been checked.
 
+## GUI
+
+The **Filesystem salvage** tab shows a **Re-link in place (dangerous)** card
+once an export verifies.
+
+1. **Preview re-link (read-only)** builds the plan and lists every file, write
+   count, journal path, warnings and blockers. The source is untouched.
+2. Tick **I have a separate backup of this device** and type the exact
+   `REPAIR <device>` string. The red **Re-link in place** button stays disabled
+   until both match and the plan has no blockers.
+3. **Undo last re-link** restores the journaled sectors; it is enabled only
+   when the journal exists and the target is still the same size.
+
+The CLI applies the same gates; the GUI never weakens them.
+
 ## Limits
 
-- **FAT12/16/32 only today.** exFAT re-link needs allocation-bitmap edits and
-  entry-set reconstruction; it is reported as unsupported rather than guessed.
+- **Supported formats:** FAT12/16/32 and exFAT. NTFS and ext2/3/4 re-link are
+  not implemented and are reported as unsupported rather than guessed.
 - A candidate must be `ready` (full chain) or `partial` (recoverable prefix).
   A `partial` file is re-linked truncated, with a warning.
 - Clusters already owned by another chain block the candidate; the tool never
-  steals an allocation.
+  steals an allocation. For exFAT, a cluster still marked in the bitmap is
+  accepted only when the entry is `ready` (no live file claims it); a `partial`
+  entry needs genuinely free clusters.
 - No new clusters are allocated: the root directory must already have a free
-  entry, and the file's clusters must be free or still form its intact chain.
-- No LFN, no nested-path restoration, no NTFS/ext4 writes.
+  entry set, and the file's clusters must be free or still form its intact
+  chain. A fragmented exFAT bitmap is refused.
+- FAT: no LFN, no nested-path restoration. exFAT: no nested-path restoration.
+- No NTFS/ext4 writes.
 
 ## Related
 

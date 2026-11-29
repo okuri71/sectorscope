@@ -82,6 +82,31 @@ self-assessment dominate.
   regions.
 - Optical drives are enumerated, but usually do not expose health telemetry.
 
+## Flash media (USB and SD)
+
+USB sticks and SD cards get their own identity/age report rather than being
+forced into a SMART-shaped answer:
+
+```sh
+sudo sectorscope-cli flash /dev/sdb
+sudo sectorscope-cli flash --json
+```
+
+The **Health** tab also shows the transport, capacity, SD card identity and
+manufacture date, and any wear counters the bridge exposes.
+
+- **SD/MMC:** the kernel exposes the 16-byte CID, which contains the
+  manufacturer, OEM, product name, serial and manufacture date. That date gives
+  a real **calendar age**, unlike HDD/SSD SMART. A card about ten years old with
+  no wear telemetry is graded `AGING`, not `GOOD`.
+- **USB:** bridge vendor/model/serial and capacity are available; SMART usually
+  is not. The report says so explicitly instead of treating absence as failure.
+- **Wear:** `percentage_used`, media errors and bytes written are shown when
+  `smartctl` can talk to the controller (some USB SSDs and NVMe bridges).
+- **Limits:** cheap flash can fail with no warning. A surface scan remains the
+  meaningful read test, and a separate verified backup remains the only real
+  protection.
+
 ## Permissions
 
 On Linux, `smartctl` needs raw device access, so SMART is normally available

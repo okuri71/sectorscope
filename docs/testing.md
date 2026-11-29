@@ -29,7 +29,8 @@ Current coverage (90 tests, all passing):
 | exFAT salvage | boot geometry, entry sets and UTF-16 names, `NoFatChain` contiguous files, FAT-chained fragments, deleted entries, bitmap-based lost chains, export + verify |
 | ext4 salvage | ext2/ext3/ext4 naming from feature flags, extent trees, sparse holes, legacy block maps, directory walk, unlinked-inode preview with block-bitmap states, export + verify |
 | NTFS salvage | boot geometry and record-size calculation, fixup validation, runlist decoding with sparse holes and signed deltas, directory index walk, deleted-record preview with `$Bitmap` states, export + verify |
-| Re-link | dry run writes nothing, apply re-links a deleted FAT entry, read-back verification, exact backup/confirmation gates, undo restores the image byte-for-byte, an unverified export is refused |
+| Re-link | FAT: dry run writes nothing, apply re-links a deleted entry, read-back verification, exact backup/confirmation gates, undo restores the image byte-for-byte, an unverified export is refused. exFAT: entry-set checksum, allocation bitmap reuse, full UTF-16 name, apply + byte-exact undo |
+| Flash | SD CID identity/manufacture-date parsing, image targets report no flash telemetry |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
@@ -296,6 +297,25 @@ cmp "$R/fat.img" "$R/fat.orig"
 
 Also verify that `--apply` without `--i-have-a-backup`, or with a wrong
 `--confirm`, is refused and leaves the image unchanged.
+
+exFAT re-link is covered by the synthetic image test
+`relink::tests::exfat_relink_writes_entry_set_and_undoes`: it asserts the
+`0x85` entry set, its checksum, the reused allocation bit, and `cmp`-equivalent
+bytes after undo. Real exFAT media cannot be written without mounting, so no
+unprivileged real-media rehearsal exists.
+
+## 11b. Flash identity check
+
+```sh
+sectorscope-cli flash disk.img          # no live telemetry, exit 0
+sectorscope-cli flash /dev/sdb          # SD/USB identity; SMART may be unavailable
+sectorscope-cli flash --json
+```
+
+On a machine with an SD card, confirm the OEM/product/serial and manufacture
+date match the label, and that a missing `smartctl` path is reported as a
+bridge limitation rather than `CRITICAL`. The GUI **Health** tab shows the same
+fields per flash device.
 
 ## 12. Manual GUI check (X11)
 

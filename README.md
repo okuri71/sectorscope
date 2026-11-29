@@ -38,7 +38,9 @@ It ships two front-ends over one shared library:
   conservative, explainable A–F-style grade (`GOOD → AGING → WARNING →
   CRITICAL`) with a health score and reasons. A background sweep shows the
   state of **every** physical HDD/SSD/removable drive at once in the **Health**
-  tab, as badges in the target list, and via `sectorscope-cli health`.
+  tab, as badges in the target list, and via `sectorscope-cli health`. Flash
+  media also gets SD CID identity, manufacture date and any bridge-passed wear
+  counters via `sectorscope-cli flash`.
 - **Image-first acquisition** – copy a failing drive to a full-length image on
   another disk, once. Unreadable sectors are zero-filled and mapped, the map is
   crash-safe and resumable, known-bad ranges from a scan are skipped without
@@ -69,7 +71,7 @@ It ships two front-ends over one shared library:
   gates. Encrypted, RAID, LVM and ZFS targets get safe guidance instead of
   dangerous automation.
 - **Export-first filesystem salvage** – plan a FAT12/16/32, exFAT or ext2/3/4 filesystem read-only, list recoverable files with a ready/partial/overwritten state, state the exact export space needed, then write a verified tree into `live/`, `deleted/` and `lost+found/` with a CRC32-checked, crash-safe, resumable manifest. exFAT handles `NoFatChain` contiguous files, FAT-chained fragments, UTF-16 names and bitmap-based orphan detection; ext4 handles inode trees, extent maps, sparse holes and opt-in unlinked-inode preview; NTFS reads MFT records, runlists and directory indexes, with an opt-in deleted-record preview. The GUI **Filesystem salvage** tab and `sectorscope-cli salvage` share the engine.
-- **In-place re-link (opt-in, FAT)** – after a verified export, put a deleted FAT entry back into the root directory and rebuild its chain, writing only the root entry, FAT sectors and nothing else. Every touched sector is journaled before the first write; `undo` restores the before-images byte for byte. Gated by unmounted + root + backup acknowledgement + exact `REPAIR <device>`. exFAT re-link is the next slice.
+- **In-place re-link (opt-in, FAT/exFAT)** – after a verified export, put a deleted entry back into the root directory: FAT rebuilds its chain; exFAT writes a checksummed `0x85/0xC0/0xC1` entry set and allocation-bitmap bits (FAT links only when fragmented). File data is never touched. Every changed sector is journaled before the first write; `undo` restores the before-images byte for byte. Gated by unmounted + root + backup acknowledgement + exact `REPAIR <device>`; the GUI card uses the same gates.
 - **Partition-table forensics** – read the MBR, extended EBR chain and GPT primary/backup headers, validate CRC32s, name known partition types, flag hidden/protective slots, and report gaps, overlaps and out-of-range partitions without editing anything.
 - **Bad-sector → filename impact** – join a scan or image map with a salvage plan to name every file that owns damaged bytes, with per-file overlap offsets, `intact`/`slow`/`damaged`/`destroyed` states and an unassigned-byte count for metadata-only damage.
 - **Verification and evidence bundles** – re-hash an exported tree against its manifest (`verify`), then collect scan, map, partition, impact, salvage, verification and SMART reports into one folder with a CRC32 index and README (`evidence`). Recovered images can be previewed as a bounded contact sheet.
@@ -134,6 +136,7 @@ Start at [docs/README.md](docs/README.md):
 - [Recovery: types, estimates, limits](docs/recovery.md)
 - [Filesystem salvage: export first](docs/fat-salvage.md)
 - [In-place re-link and undo](docs/relink.md)
+- [Health, age and flash media](docs/health.md)
 - [Forensics: partitions and file impact](docs/forensics.md)
 - [Verification, evidence and contact sheets](docs/evidence.md)
 - [Platform support matrix](docs/platforms.md)

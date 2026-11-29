@@ -13,11 +13,13 @@ use sectorscope_core::evidence::{self, EvidenceBundle, EvidenceKind, EvidenceSou
 use sectorscope_core::fat::{
     self, EntryState, SalvageOptions, SalvagePlan, SalvageReport, SalvageSnapshot,
 };
+use sectorscope_core::flash::{self, FlashHealth};
 use sectorscope_core::fs::{self, CheckOutcome, FsInfo, RepairAuthority};
 use sectorscope_core::hex::{self, FindProgress, FindReport, FindRequest, HexDump, HexRequest};
 use sectorscope_core::history;
 use sectorscope_core::impact::{self, ImpactOptions, ImpactReport, MediaSpan};
 use sectorscope_core::partition::{self, PartitionReport};
+use sectorscope_core::relink::{self, ApplyOptions};
 use sectorscope_core::report;
 use sectorscope_core::salvage;
 use sectorscope_core::scan::{self, ScanOptions, ScanReport, ScanSnapshot};
@@ -68,6 +70,7 @@ struct DiskHealth {
     target: TargetInfo,
     smart: SmartInfo,
     health: HealthAssessment,
+    flash: FlashHealth,
 }
 
 struct HealthUi {
@@ -222,6 +225,12 @@ struct SalvageUi {
     plan: Option<SalvagePlan>,
     report: Option<SalvageReport>,
     error: Option<String>,
+    relink_prepared: Option<relink::RelinkPrepared>,
+    relink_confirm: String,
+    relink_backup: bool,
+    relink_journal: Option<PathBuf>,
+    relink_report: Option<relink::RelinkReport>,
+    relink_error: Option<String>,
 }
 
 impl Default for SalvageUi {
@@ -242,6 +251,12 @@ impl Default for SalvageUi {
             plan: None,
             report: None,
             error: None,
+            relink_prepared: None,
+            relink_confirm: String::new(),
+            relink_backup: false,
+            relink_journal: None,
+            relink_report: None,
+            relink_error: None,
         }
     }
 }
@@ -580,6 +595,12 @@ impl SectorScopeApp {
         self.salvage.report = None;
         self.salvage.snapshot = None;
         self.salvage.error = None;
+        self.salvage.relink_prepared = None;
+        self.salvage.relink_confirm.clear();
+        self.salvage.relink_backup = false;
+        self.salvage.relink_journal = None;
+        self.salvage.relink_report = None;
+        self.salvage.relink_error = None;
         self.salvage.running = false;
         self.salvage.exporting = false;
         self.salvage.rx = None;
@@ -1119,6 +1140,10 @@ impl SectorScopeApp {
         self.salvage.report = None;
         self.salvage.snapshot = None;
         self.salvage.error = None;
+        self.salvage.relink_prepared = None;
+        self.salvage.relink_report = None;
+        self.salvage.relink_error = None;
+        self.salvage.relink_confirm.clear();
         let (tx, rx) = mpsc::channel();
         self.salvage.rx = Some(rx);
         let cancel = self.salvage.cancel.clone();
@@ -1166,6 +1191,10 @@ impl SectorScopeApp {
         self.salvage.snapshot = None;
         self.salvage.report = None;
         self.salvage.error = None;
+        self.salvage.relink_prepared = None;
+        self.salvage.relink_report = None;
+        self.salvage.relink_error = None;
+        self.salvage.relink_confirm.clear();
         let (tx, rx) = mpsc::channel();
         self.salvage.rx = Some(rx);
         let cancel = self.salvage.cancel.clone();
@@ -1181,6 +1210,106 @@ impl SectorScopeApp {
             .map_err(|error| error.to_string());
             let _ = tx.send(SalvageMessage::ExportDone(result));
         });
+    }
+
+    fn preview_relink(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let Some(report) = self.salvage.report.clone() else {
+            self.salvage.relink_error =
+                Some("Export and verify the files first.".to_string());
+            return;
+        };
+        if target.is_block_device() && !util::is_root() {
+            self.salvage.relink_error = Some(
+                "Raw block-device access needs root. Use an image file or launch with sudo."
+                    .to_string(),
+            );
+            return;
+        }
+        self.salvage.relink_error = None;
+        match relink::prepare(&target, &report.manifest_path, None) {
+            Ok(prepared) => {
+                self.log(format!(
+                    "Re-link preview: {} file(s), {} write(s), {} byte(s). Nothing was changed.",
+                    prepared.plan.entries.len(),
+                    prepared.plan.writes.len(),
+                    prepared.plan.writes.iter().map(|write| write.length).sum::<u64>()
+                ));
+                self.salvage.relink_journal = Some(prepared.plan.journal_path.clone());
+                self.salvage.relink_prepared = Some(prepared);
+            }
+            Err(error) => {
+                self.salvage.relink_prepared = None;
+                self.salvage.relink_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn apply_relink(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let Some(prepared) = self.salvage.relink_prepared.clone() else {
+            return;
+        };
+        if target.size_bytes != prepared.plan.source_size {
+            self.salvage.relink_error =
+                Some("The target changed size since the preview. Rebuild it.".to_string());
+            return;
+        }
+        let confirmation = self.salvage.relink_confirm.clone();
+        match relink::apply(
+            &target,
+            &prepared,
+            &ApplyOptions {
+                backup_ack: self.salvage.relink_backup,
+                confirmation,
+            },
+        ) {
+            Ok(report) => {
+                self.log(format!(
+                    "Re-link applied: {} file(s); journal {}. Undo restores the before-image.",
+                    report.files_relinked,
+                    report.journal_path.display()
+                ));
+                self.salvage.relink_journal = Some(report.journal_path.clone());
+                self.salvage.relink_report = Some(report);
+                self.salvage.relink_prepared = None;
+                self.salvage.relink_confirm.clear();
+                self.salvage.relink_backup = false;
+            }
+            Err(error) => {
+                self.salvage.relink_error = Some(error.to_string());
+                self.log(format!("Re-link failed: {error}"));
+            }
+        }
+    }
+
+    fn undo_relink(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let Some(journal) = self.salvage.relink_journal.clone() else {
+            return;
+        };
+        match relink::undo(&target, &journal) {
+            Ok(report) => {
+                self.log(format!(
+                    "Undo restored {} sector(s) from {}.",
+                    report.sectors,
+                    journal.display()
+                ));
+                self.salvage.relink_report = None;
+                self.salvage.relink_prepared = None;
+                self.salvage.relink_error = None;
+            }
+            Err(error) => {
+                self.salvage.relink_error = Some(error.to_string());
+                self.log(format!("Undo failed: {error}"));
+            }
+        }
     }
 
     fn poll_salvage(&mut self) {
@@ -1812,12 +1941,14 @@ impl SectorScopeApp {
         std::thread::spawn(move || {
             let mut items = Vec::with_capacity(targets.len());
             for target in targets {
-                let smart = smart::read_smart(&target);
-                let health = smart::assess(&smart, target.rotational);
+                let flash = flash::inspect(&target);
+                let smart = flash.smart.clone();
+                let health = flash.health.clone();
                 items.push(DiskHealth {
                     target,
                     smart,
                     health,
+                    flash,
                 });
             }
             let _ = tx.send(Ok(items));
@@ -3067,6 +3198,48 @@ impl SectorScopeApp {
                             );
                         }
 
+                        if item.flash.is_flash {
+                            ui.add_space(4.0);
+                            egui::Grid::new(format!("flash_info_{}", target.name))
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    kv(ui, "Transport", item.flash.transport.clone());
+                                    kv(
+                                        ui,
+                                        "Capacity",
+                                        util::human_bytes(item.flash.capacity_bytes),
+                                    );
+                                    if let Some(card) = &item.flash.sd {
+                                        kv(
+                                            ui,
+                                            "SD card",
+                                            format!("{} {}", card.oem_id, card.product),
+                                        );
+                                        if let Some(date) = &card.manufacture_date {
+                                            kv(ui, "Manufactured", date.clone());
+                                        }
+                                        if let Some(age) = card.age_years {
+                                            kv(ui, "Card age", format!("{age:.1} years"));
+                                        }
+                                    }
+                                    if let Some(used) = item.smart.nvme_percentage_used {
+                                        kv(ui, "Endurance used", format!("{used}%"));
+                                    }
+                                    if let Some(errors) = item.smart.nvme_media_errors {
+                                        kv(ui, "Media errors", errors.to_string());
+                                    }
+                                });
+                            ui.label(
+                                RichText::new(item.flash.health.calendar_age_note.clone())
+                                    .small()
+                                    .color(MUTED),
+                            );
+                            for note in item.flash.notes.iter().take(2) {
+                                ui.label(RichText::new(note).small().color(MUTED));
+                            }
+                        }
+
                         if ui.small_button("Open details").clicked() {
                             open_target = Some(target.clone());
                         }
@@ -4229,13 +4402,16 @@ impl SectorScopeApp {
     }
 
     fn salvage_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(_target) = self.target.clone() else {
+        let Some(target) = self.target.clone() else {
             self.welcome(ui);
             return;
         };
         let mut build = false;
         let mut export = false;
         let mut verify = false;
+        let mut prepare_relink = false;
+        let mut apply_relink = false;
+        let mut undo_relink = false;
 
         egui::ScrollArea::vertical()
             .id_salt("salvage_tab")
@@ -4557,10 +4733,191 @@ impl SectorScopeApp {
             });
         }
 
+        if let Some(export) = self.salvage.report.clone() {
+            if export.failures == 0 && export.verified > 0 {
+                card(ui, "Re-link in place (dangerous)", |ui| {
+                    ui.label(
+                        "Opt-in alternative to restoring onto another disk: put a deleted entry from the \
+                         verified export back into its original filesystem. Only directory entries, \
+                         allocation metadata and (for fragmented files) chain links are written; file \
+                         data is never touched. Preview first, keep a separate backup, then type the \
+                         exact confirmation. Undo restores the recorded sectors byte for byte.",
+                    );
+                    for blocker in &export.notes {
+                        ui.label(RichText::new(blocker).small().color(MUTED));
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.salvage.running,
+                                egui::Button::new("Preview re-link (read-only)"),
+                            )
+                            .clicked()
+                        {
+                            prepare_relink = true;
+                        }
+                        if let Some(prepared) = &self.salvage.relink_prepared {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} file(s) · {} write(s) · {}",
+                                    prepared.plan.entries.len(),
+                                    prepared.plan.writes.len(),
+                                    util::human_bytes(
+                                        prepared.plan.writes.iter().map(|w| w.length).sum()
+                                    )
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
+                        }
+                    });
+
+                    if let Some(prepared) = self.salvage.relink_prepared.clone() {
+                        ui.add_space(6.0);
+                        egui::Grid::new("relink_entries")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([14.0, 3.0])
+                            .show(ui, |ui| {
+                                for header in ["STATE", "SIZE", "NEW NAME", "ORIGINAL"] {
+                                    ui.label(RichText::new(header).small().strong().color(MUTED));
+                                }
+                                ui.end_row();
+                                for entry in &prepared.plan.entries {
+                                    let color = match entry.state {
+                                        EntryState::Ready => GREEN,
+                                        EntryState::Partial => YELLOW,
+                                        _ => RED,
+                                    };
+                                    ui.label(RichText::new(entry.state.label()).small().color(color));
+                                    ui.label(util::human_bytes(entry.size));
+                                    ui.label(&entry.new_name);
+                                    ui.label(
+                                        RichText::new(&entry.original_path).small().color(MUTED),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                        ui.label(
+                            RichText::new(format!(
+                                "Journal: {}",
+                                prepared.plan.journal_path.display()
+                            ))
+                            .small()
+                            .color(MUTED),
+                        );
+                        for warning in &prepared.plan.warnings {
+                            ui.label(
+                                RichText::new(format!("warning: {warning}"))
+                                    .small()
+                                    .color(YELLOW),
+                            );
+                        }
+                        for blocker in &prepared.plan.blockers {
+                            ui.label(
+                                RichText::new(format!("blocker: {blocker}"))
+                                    .small()
+                                    .color(RED),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.salvage.relink_backup,
+                            "I have a separate backup of this device",
+                        );
+                        let expected = format!("REPAIR {}", target.path.display());
+                        ui.horizontal(|ui| {
+                            ui.label("Type");
+                            ui.label(RichText::new(&expected).monospace().small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.salvage.relink_confirm)
+                                    .desired_width(220.0)
+                                    .hint_text(&expected),
+                            );
+                        });
+                        let ready = prepared.plan.blockers.is_empty()
+                            && self.salvage.relink_backup
+                            && self.salvage.relink_confirm.trim() == expected;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    ready,
+                                    egui::Button::new(
+                                        RichText::new("Re-link in place")
+                                            .strong()
+                                            .color(Color32::BLACK),
+                                    )
+                                    .fill(RED),
+                                )
+                                .clicked()
+                            {
+                                apply_relink = true;
+                            }
+                            if !prepared.plan.blockers.is_empty() {
+                                ui.label(
+                                    RichText::new("Resolve the blockers above first.")
+                                        .small()
+                                        .color(RED),
+                                );
+                            }
+                        });
+                    }
+
+                    if let Some(report) = &self.salvage.relink_report {
+                        ui.label(
+                            RichText::new(format!(
+                                "Applied: {} file(s) re-linked; {} byte(s) written and verified.",
+                                report.files_relinked, report.bytes_written
+                            ))
+                            .color(GREEN)
+                            .strong(),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        let journal_ready = self
+                            .salvage
+                            .relink_journal
+                            .as_ref()
+                            .map(|path| path.exists())
+                            .unwrap_or(false);
+                        if ui
+                            .add_enabled(journal_ready, egui::Button::new("Undo last re-link"))
+                            .clicked()
+                        {
+                            undo_relink = true;
+                        }
+                        if journal_ready {
+                            ui.label(
+                                RichText::new(
+                                    "Undo requires the same unmounted target and restores every \
+                                     journaled sector.",
+                                )
+                                .small()
+                                .color(MUTED),
+                            );
+                        }
+                    });
+                    if let Some(error) = &self.salvage.relink_error {
+                        ui.label(RichText::new(error).color(RED));
+                    }
+                });
+            }
+        }
+
             });
 
         if verify {
             self.start_verify();
+        }
+        if prepare_relink {
+            self.preview_relink();
+        }
+        if apply_relink {
+            self.apply_relink();
+        }
+        if undo_relink {
+            self.undo_relink();
         }
         if build {
             self.start_salvage_plan();

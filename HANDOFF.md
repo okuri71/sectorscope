@@ -1,44 +1,51 @@
 # Handoff — SectorScope
 
-Written 2026-11-29 for the next agent (opencode). The repo is at
-`sectorscope` (the `project-root` path in the brief is
-root-owned; do not try to create it).
+Written 2026-11-29. The repo is at `sectorscope` (the
+`project-root` path in the brief is root-owned; do not try to create it).
 
 ## Where the project stands
 
 | Milestone | State |
 | --- | --- |
-| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a` |
+| M0 progress model + git/tag | Done — tags `v0.1`, `m5`, `m6`, `m6b`, `m7a`, `m7` |
 | M1 triage + history | Done |
 | M2 image-first acquisition | Done |
 | M3 FAT12/16/32 salvage + space gate + export/verify | Done |
 | M4 partition forensics + bad-sector→file impact | Done |
 | M5 verify UI + contact sheet + evidence bundle | Done |
 | M6 exFAT, ext4, ext4 orphan preview, NTFS preview/export | Done |
-| M7 in-place re-link + undo | **Partial — FAT12/16/32 done; exFAT and GUI card remain** |
-| M8 flash health / HFS+ / Windows / macOS | Not started |
+| M7 in-place re-link + undo | Done — FAT12/16/32, exFAT, CLI and GUI card |
+| M8 flash health / HFS+ / Windows / macOS | **Partial — USB/SD flash health done; HFS+ and platform backends remain** |
 
-Latest commits: `M7: in-place FAT re-link with undo` (tag `m7a`), then
-`017ee67` M6 NTFS (tag `m6b`), `b5260d9` ext4 orphan preview, `6a9961c`
-exFAT + ext4. Working tree is clean. **90 core tests pass.**
+Latest commit:
+
+- `M7: in-place FAT/exFAT re-link with undo` (tag `m7`; `m7a` remains on the
+  earlier FAT-only slice). The same tree also contains the first M8 slice:
+  `core/flash.rs`, CLI `flash`, and the Health-tab flash fields.
+
+Earlier: `017ee67` M6 NTFS (tag `m6b`), `b5260d9` ext4 orphan preview,
+`6a9961c` exFAT + ext4, `42759ef` M7 FAT (tag `m7a`). Working tree is clean.
+**93 core tests pass.**
 
 ## Read these first
 
 - `docs/requirements.md` — requirement → code map and honest gaps.
 - `docs/architecture.md` — module layout and data flows.
 - `docs/fat-salvage.md` — export-first pipeline for FAT/exFAT/ext4/NTFS.
-- `docs/relink.md` — the M7 design: gates, journal, limits.
+- `docs/relink.md` — re-link gates, journal, exFAT details, GUI, limits.
+- `docs/health.md` — SMART, flash identity, SD CID age and wear.
 - `docs/testing.md` — every feature exercised without root.
-- `crates/core/src/relink.rs` — newest module; FAT planner, journal, apply, undo.
+- `crates/core/src/relink.rs` — FAT/exFAT planner, journal, apply, undo.
+- `crates/core/src/flash.rs` — sysfs/SD CID/USB identity and flash health.
 - `crates/core/src/fat.rs` — `SalvagePlan`/`FatEntry`/`FatInfo`, export/verify.
-- `crates/core/src/safety.rs` — existing repair gates.
+- `crates/core/src/safety.rs` — repair gates.
 - `crates/core/src/ext4.rs`, `crates/core/src/ntfs.rs` — other readers.
 
 ## Verify the current state
 
 ```sh
 cd sectorscope
-cargo test -p sectorscope-core          # 90 passed
+cargo test -p sectorscope-core          # 93 passed
 cargo check --workspace                 # GUI included
 cargo build -p sectorscope-cli
 ./target/debug/sectorscope-cli selftest
@@ -67,60 +74,35 @@ sectorscope-cli undo "$R/fat.img" --journal "$R/out/sectorscope-relink-journal.j
 cmp "$R/fat.img" "$R/fat.orig"                       # byte-identical undo
 ```
 
-Real ext4 and NTFS recipes are in `docs/testing.md` sections 5 and 6.
+Real ext4 and NTFS recipes are in `docs/testing.md` sections 5 and 6. The exFAT
+re-link test is synthetic (`relink::tests::exfat_relink_writes_entry_set_and_undoes`)
+because writing a real exFAT volume needs mounting.
 
-## Remaining M7 work
+## What M7 now does
 
-### 1. exFAT re-link (core slice)
+- **FAT12/16/32:** root entry + FAT chain; 8.3 names; free-or-intact chains.
+- **exFAT:** scans the root chain for the `0x81` bitmap and `0x82` up-case
+  table; writes bitmap bits, a checksummed `0x85`/`0xC0`/`0xC1` set with
+  UTF-16 name + name hash, and FAT links only when runs are fragmented.
+- **Journal:** every touched sector, CRC32, `.part` + `fsync` + rename before
+  the first write; read-back verification; byte-exact undo.
+- **GUI:** Filesystem salvage → **Re-link in place (dangerous)**; preview,
+  blockers, backup checkbox, exact `REPAIR <device>`, red apply button, Undo.
+- **Refusals:** exFAT fragmented bitmap, allocated clusters on `partial`
+  entries, no free root set, unverified export, any failed safety gate.
 
-`relink::prepare` currently returns `Unsupported` for exFAT. Implement it in
-`crates/core/src/relink.rs` by branching on `info.kind == FatKind::Exfat`
-before the FAT-only code:
+## Remaining M8 work
 
-- **Find the allocation bitmap.** exFAT stores a `0x81` system entry in the
-  root directory whose first cluster is the bitmap start. Scan the root
-  directory entry-set chain (the FAT has those clusters) to locate it. The
-  bitmap is indexed by `cluster - 2`, one bit per cluster.
-- **Choose the name form.** exFAT names are UTF-16 and can use the full name,
-  unlike the FAT 8.3 fallback: primary `0x85`, stream `0xC0` (name length at
-  0x03, first cluster at 0x14, data length at 0x18, flags at 0x01 bit 0x02 =
-  `NoFatChain`), then one `0xC1` per 15 UTF-16 code units. Entry sets occupy a
-  contiguous run of free 32-byte slots in the root directory chain.
-- **Allocation.** For a contiguous run set `NoFatChain` and mark every cluster
-  in the bitmap. For fragmented runs, write FAT links and clear `NoFatChain`.
-  Refuse any cluster already marked used by someone else.
-- **Writes to journal:** bitmap sectors, FAT sectors (fragmented case) and the
-  new entry-set slots. Everything else stays unchanged.
-- Reuse the journal, gates, read-back and undo code unchanged; `undo` already
-  restores arbitrary sectors.
-- **Tests:** the exFAT builder lives at the bottom of `crates/core/src/fat.rs`
-  tests (`build_exfat`); either copy a minimal version into `relink.rs` tests or
-  lift a small shared test helper. Cover: dry-run no writes, apply restores the
-  file, bitmap bits set, undo byte-identical, a used cluster blocks the
-  candidate.
-- **Docs:** extend `docs/relink.md` and change requirement 42 to Done once
-  exFAT works; update `docs/testing.md` and this file.
-
-### 2. GUI card
-
-Add a **Re-link (dangerous)** card in the Filesystem salvage tab after the
-export result. It must show the dry-run plan and never auto-apply. Require the
-same typed `REPAIR <device>` confirmation and a backup checkbox; keep the
-button disabled until both match. Use `relink::prepare`/`apply` and surface
-blockers. Add an **Undo** button that runs `relink::undo` on the journal path.
-GUI verification is via Xvfb only (`DISPLAY=:99`).
-
-### 3. Finish and tag
-
-When both slices pass: update README/docs/HANDOFF, commit as
-`M7: in-place FAT/exFAT re-link with undo`, tag `m7` (leave `m7a` in place).
-
-## After M7: M8
-
-- Flash-media health (USB/SD wear, erase counts, life estimates).
-- HFS+ catalog preview (no rebuild).
-- Windows/macOS backends; keep Linux-first documentation.
-- Nothing here should weaken the read-only default.
+1. **HFS+ catalog preview (no rebuild).** Read the volume header, catalog
+   B-tree and extent overflow records; list live/deleted names and extents;
+   export live files and deleted extents only when intact; never write HFS+.
+   Add a synthetic image test and update requirement 10.
+2. **Platform backends.** Windows/macOS device enumeration and raw-read paths
+   are still Linux-only. Keep Linux-first documentation; do not claim builds
+   that cannot be tested here. See `docs/platforms.md`.
+3. **Flash health refinement.** SD CSD speed/class fields, eMMC `life_time`
+   estimates when sysfs exposes them, and better USB-bridge identification.
+   The current module deliberately reports missing telemetry as a limitation.
 
 ## Hard rules and environment constraints
 
@@ -130,20 +112,24 @@ When both slices pass: update README/docs/HANDOFF, commit as
   `mtools`, `ntfs*` userspace tools. Never run `sudo` — no passwordless sudo.
 - **Do not test on the real display** (locked). `Xvfb :99` is available.
 - **`cargo fmt`/`clippy` are not installed.** Do not claim them; say so.
-- CLI exit codes: `0` ok, `1` nothing to do/incomplete, `2` runtime, `3` space
-  refusal, `4` finder no-match, `130` cancelled.
+- CLI exit codes: `0` ok, `1` nothing to do/incomplete/attention, `2` runtime,
+  `3` space refusal, `4` finder no-match, `130` cancelled.
 - `verify_export` counts skipped files in `checked` but not `ok`.
 - Sparse holes are `ClusterRun { start: 0, count }`; export writes zeros and
   `impact` skips them.
 - New manifest fields must be `#[serde(default)]` to keep older reports
   readable.
-- Re-link limits are deliberate: root directory only, no LFN for FAT, partial
-  files truncated, no cluster stealing, no NTFS/ext4 writes.
+- Re-link limits are deliberate: root directory only, no FAT LFN, no nested
+  paths, partial files truncated, no cluster stealing, no NTFS/ext4 writes.
+- exFAT system files are normally contiguous even when their FAT chain is not
+  populated; `read_exfat_stream` falls back to consecutive clusters.
+- SD CID is big-endian 16 bytes: OEM at `[1..3]`, product `[3..8]`, serial
+  `[8..12]`, manufacture date `[12..14]` (month `0x0F` high nibble, year offset
+  2000).
 
 ## Definition of done for the next session
 
-- `cargo test -p sectorscope-core` green (new total ≥ 95).
+- `cargo test -p sectorscope-core` green (currently 93).
 - `cargo check --workspace` green.
-- exFAT re-link dry-run/apply/undo demonstrated on a synthetic image with
-  `cmp` proving the undo is byte-exact.
-- Docs and `HANDOFF.md` updated; commit made and tagged `m7`.
+- HFS+ preview demonstrated on a synthetic image, with export + verify.
+- Docs and this file updated; commit and tag only when the slice is complete.

@@ -48,6 +48,23 @@ drive.
 Exit code: `0` if no drive is `WARNING`/`CRITICAL`, `1` otherwise. `UNKNOWN`
 does not count as attention. See [health.md](health.md).
 
+### `flash [target]`
+
+Report USB/SD flash identity and age without pretending it is a hard drive.
+Shows transport, capacity, SD CID data (OEM, product, serial, manufacture
+date), bridge/device strings, and SMART wear counters when the bridge passes
+them through. Missing SMART is reported as a limitation, not a failure.
+
+```sh
+sudo sectorscope-cli flash
+sudo sectorscope-cli flash /dev/sdb
+sudo sectorscope-cli flash --json
+```
+
+Columns: `NAME TRANSPORT GRADE CARD AGE SUMMARY`, followed by per-device
+identity, wear, age note and caveats. Exit code is `1` when any device is
+`WARNING`/`CRITICAL`, `0` otherwise. See [health.md](health.md).
+
 ### `info <target>`
 Show identity, geometry, SMART health/age and filesystem metadata for one
 target.
