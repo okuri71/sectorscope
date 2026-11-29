@@ -19,8 +19,8 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- M8: platform SMART/check planning and headless GUI flash tests (tag `m8d`):
-  `smartctl` path normalization for macOS raw disks, `chkdsk` and
+- `548b26d` M8: platform SMART/check planning and headless GUI flash tests
+  (tag `m8d`): `smartctl` path normalization for macOS raw disks, `chkdsk` and
   `fsck_hfs`/`fsck_msdos`/`fsck_exfat` check/repair plans behind the existing
   gates, an end-to-end eMMC sysfs test and two pure-render Health-row tests.
   **112 core tests + 2 GUI tests pass.**
