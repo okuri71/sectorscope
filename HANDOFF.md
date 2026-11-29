@@ -19,7 +19,7 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- M8: blocker fixes, macOS CI and a real FAT check (tag `m8g`): every Check-tab
+- `3ae9197` M8: blocker fixes, macOS CI and a real FAT check (tag `m8g`): every Check-tab
   blocker now carries its clearing action, the compile job covers both
   `windows-latest` and `macos-latest`, and a CLI integration test builds a
   4 MiB FAT12 image and runs a read-only `fsck.fat` on it.
