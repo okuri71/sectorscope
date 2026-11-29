@@ -18,7 +18,7 @@
 //! The source is opened read-only. Nothing is written until the shared export
 //! writer runs against the explicit plan.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +122,8 @@ impl Ext4Info {
 struct Inode {
     mode: u16,
     size: u64,
+    links_count: u16,
+    deleted_at: u32,
     flags: u32,
     block: [u8; 60],
 }
@@ -330,12 +332,16 @@ impl Ext4Volume {
             0
         };
         let size = size_lo | (size_hi << 32);
+        let deleted_at = u32_at(&bytes, 0x14);
+        let links_count = u16_at(&bytes, 0x1A);
         let flags = u32_at(&bytes, 0x20);
         let mut block = [0u8; 60];
         block.copy_from_slice(&bytes[0x28..0x64]);
         Ok(Inode {
             mode,
             size,
+            links_count,
+            deleted_at,
             flags,
             block,
         })
@@ -568,6 +574,9 @@ struct WalkState {
     entries: Vec<FatEntry>,
     directories: Vec<DirRecord>,
     visited: HashSet<u32>,
+    /// Every inode that a live directory entry points at, so the orphan scan
+    /// never re-lists something that is still linked.
+    live_inodes: HashSet<u32>,
     warnings: Vec<String>,
     notes: Vec<String>,
     skipped_symlinks: u64,
@@ -609,12 +618,16 @@ where
         entries: Vec::new(),
         directories: Vec::new(),
         visited: HashSet::new(),
+        live_inodes: HashSet::new(),
         warnings: Vec::new(),
         notes: Vec::new(),
         skipped_symlinks: 0,
         skipped_special: 0,
     };
     volume.walk_dir(2, "", 0, &mut state, cancel, &mut meter, &mut on_progress, started)?;
+    if options.orphan_inodes {
+        volume.scan_orphans(&mut state, cancel, &mut meter, &mut on_progress)?;
+    }
 
     if state.skipped_symlinks > 0 {
         state.notes.push(format!(
@@ -717,6 +730,200 @@ fn empty_plan(
 }
 
 impl Ext4Volume {
+    /// Read a block bitmap for one block group. The group descriptor points at
+    /// it, and the 64-bit high half is only present on 64-bit filesystems.
+    fn block_bitmap(&mut self, group: u32) -> Result<Vec<u8>, Ext4Error> {
+        let gdt = (self.info.first_data_block as u64 + 1) * self.info.block_size as u64;
+        let offset = gdt + group as u64 * self.info.desc_size as u64;
+        let mut descriptor = vec![0u8; self.info.desc_size as usize];
+        self.read_at(offset, &mut descriptor)?;
+        let lo = u32_at(&descriptor, 0) as u64;
+        let hi = if self.info.feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT != 0
+            && descriptor.len() >= 0x24
+        {
+            u32_at(&descriptor, 0x20) as u64
+        } else {
+            0
+        };
+        Ok(self.read_block(lo | (hi << 32))?)
+    }
+
+    /// `Some(true)` when the block is marked in use, `Some(false)` when it is
+    /// free, `None` when the bitmap itself cannot be read.
+    fn block_is_allocated(
+        &mut self,
+        cache: &mut HashMap<u32, Option<Vec<u8>>>,
+        block: u32,
+    ) -> Option<bool> {
+        if block < self.info.first_data_block {
+            return Some(true);
+        }
+        let group = (block - self.info.first_data_block) / self.info.blocks_per_group;
+        if group as u64 >= self.info.group_count() {
+            return None;
+        }
+        if !cache.contains_key(&group) {
+            let bitmap = self.block_bitmap(group).ok();
+            cache.insert(group, bitmap);
+        }
+        let bitmap = cache.get(&group)?.as_ref()?;
+        let index = (block - self.info.first_data_block) % self.info.blocks_per_group;
+        let byte = bitmap.get(index as usize / 8)?;
+        Some((byte >> (index % 8)) & 1 == 1)
+    }
+
+    /// Preview unlinked inodes: ext2/3/4 clears the directory entry on delete
+    /// but often leaves the inode behind. Without a name these are exported as
+    /// `inode_<n>.bin`, and the block bitmap tells us whether their blocks have
+    /// been handed to someone else since deletion.
+    fn scan_orphans<F>(
+        &mut self,
+        state: &mut WalkState,
+        cancel: &AtomicBool,
+        meter: &mut Meter,
+        on_progress: &mut F,
+    ) -> Result<(), Ext4Error>
+    where
+        F: FnMut(&SalvageSnapshot),
+    {
+        let mut bitmaps: HashMap<u32, Option<Vec<u8>>> = HashMap::new();
+        let mut found = 0u64;
+        let mut unreadable = 0u64;
+        let mut last_emit = Instant::now();
+
+        for ino in 1..=self.info.inodes_count {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if state.visited.contains(&ino) || state.live_inodes.contains(&ino) {
+                continue;
+            }
+            if state.entries.len() + state.directories.len() >= MAX_ENTRIES {
+                state
+                    .warnings
+                    .push(format!("stopped after {MAX_ENTRIES} entries"));
+                break;
+            }
+            let Ok(inode) = self.read_inode(ino) else {
+                unreadable += 1;
+                continue;
+            };
+            if !inode.is_regular() || inode.size == 0 {
+                continue;
+            }
+            // Unlinked means links are gone, or the inode records a delete
+            // time. Data left behind with links intact belongs to the live walk.
+            if inode.links_count != 0 && inode.deleted_at == 0 {
+                continue;
+            }
+            let mut warnings = vec![
+                "the directory name is lost; the path is an inode-number placeholder"
+                    .to_string(),
+            ];
+            let runs = match self.file_runs(&inode, &mut warnings) {
+                Ok(runs) => runs,
+                Err(error) => {
+                    state
+                        .warnings
+                        .push(format!("unlinked inode {ino} is unreadable: {error}"));
+                    continue;
+                }
+            };
+            let mut free = 0u64;
+            let mut reused = 0u64;
+            let mut unknown = 0u64;
+            for run in runs.iter().filter(|run| run.start != 0) {
+                for block in run.start..run.start.saturating_add(run.count) {
+                    if block as u64 >= self.info.blocks_count {
+                        unknown += 1;
+                        continue;
+                    }
+                    match self.block_is_allocated(&mut bitmaps, block) {
+                        Some(true) => reused += 1,
+                        Some(false) => free += 1,
+                        None => unknown += 1,
+                    }
+                }
+            }
+            let total = free + reused + unknown;
+            if total == 0 {
+                continue;
+            }
+            let entry_state = if reused == 0 && unknown == 0 {
+                EntryState::Ready
+            } else if free == 0 && unknown == 0 {
+                EntryState::Overwritten
+            } else {
+                EntryState::Partial
+            };
+            if reused > 0 {
+                warnings.push(format!(
+                    "{reused} of {total} blocks are allocated to something else, so those bytes are unreliable"
+                ));
+            }
+            if unknown > 0 {
+                warnings.push(format!(
+                    "{unknown} of {total} blocks could not be checked against the allocation bitmap"
+                ));
+            }
+            let recoverable_size = if entry_state == EntryState::Overwritten {
+                0
+            } else {
+                inode.size
+            };
+            state.entries.push(FatEntry {
+                id: 0,
+                no_fat_chain: false,
+                path: format!("inode_{ino}.bin"),
+                name: format!("inode_{ino}.bin"),
+                kind: EntryKind::Deleted,
+                state: entry_state,
+                attributes: 0,
+                size: inode.size,
+                recoverable_size,
+                start_cluster: runs.first().map(|run| run.start).unwrap_or(0),
+                runs,
+                contiguous: false,
+                modified: None,
+                deleted_name_reconstructed: false,
+                warnings,
+            });
+            found += 1;
+
+            if last_emit.elapsed() >= Duration::from_millis(250) {
+                let sample = meter.observe(
+                    Stage::Salvaging,
+                    ino as u64,
+                    Some(self.info.inodes_count as u64),
+                );
+                on_progress(&SalvageSnapshot {
+                    sample,
+                    phase: "plan".to_string(),
+                    entries_found: state.entries.len() as u64,
+                    files_written: 0,
+                    bytes_done: 0,
+                    total_bytes: None,
+                    current_path: Some(format!("inode {ino}")),
+                    finished: false,
+                    cancelled: false,
+                });
+                last_emit = Instant::now();
+            }
+        }
+
+        if found > 0 {
+            state.notes.push(format!(
+                "{found} unlinked inode(s) previewed; their names are inode-number placeholders"
+            ));
+        }
+        if unreadable > 0 {
+            state
+                .warnings
+                .push(format!("{unreadable} unreadable inode slot(s) were skipped"));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk_dir<F>(
         &mut self,
@@ -791,6 +998,7 @@ impl Ext4Volume {
                     ));
                     continue;
                 };
+                state.live_inodes.insert(child_ino);
                 if child.is_dir() {
                     state.directories.push(DirRecord {
                         path: path.clone(),
@@ -1001,6 +1209,15 @@ mod tests {
         set_u32(image, at + 0x28, block);
     }
 
+    /// An inode with no links and a delete time, as an unlinked ext4 inode
+    /// looks after its directory entry has been removed.
+    fn deleted_inode(image: &mut [u8], ino: u32, size: u32, extents: &[(u32, u16, u32)]) {
+        extent_inode(image, ino, 0x81A4, size, extents);
+        let at = inode_offset(ino);
+        set_u32(image, at + 0x14, 0x6500_0000);
+        set_u16(image, at + 0x1A, 0);
+    }
+
     fn dirent(block: &mut [u8], offset: usize, ino: u32, rec_len: u16, name: &str) {
         let entry = &mut block[offset..offset + rec_len as usize];
         entry.fill(0);
@@ -1035,6 +1252,12 @@ mod tests {
         extent_inode(&mut image, 14, 0x41ED, BLOCK as u32, &[(0, 1, 25)]);
         extent_inode(&mut image, 15, 0x81A4, 3072, &[(0, 1, 31), (2, 1, 32)]);
         legacy_inode(&mut image, 16, 0x81A4, BLOCK as u32, 33);
+        deleted_inode(&mut image, 17, 100, &[(0, 1, 34)]);
+        deleted_inode(&mut image, 18, 100, &[(0, 1, 35)]);
+        // Block bitmap for group 0; mark block 35 as handed to someone else.
+        set_u32(&mut image, 2 * BLOCK, 21);
+        let bit = 35 - 1;
+        image[21 * BLOCK + bit / 8] |= 1 << (bit % 8);
 
         let root = 24 * BLOCK;
         dirent(&mut image[root..root + BLOCK], 0, 2, 12, ".");
@@ -1054,6 +1277,8 @@ mod tests {
         image[31 * BLOCK..32 * BLOCK].fill(0xA1);
         image[32 * BLOCK..33 * BLOCK].fill(0xB2);
         image[33 * BLOCK..34 * BLOCK].fill(0xC3);
+        image[34 * BLOCK..34 * BLOCK + 100].fill(0xD4);
+        image[35 * BLOCK..35 * BLOCK + 100].fill(0xD5);
         std::fs::write(path, &image).unwrap();
         image
     }
@@ -1140,6 +1365,55 @@ mod tests {
         let verify = verify_export(&report.manifest_path).unwrap();
         assert_eq!(verify.checked, 3);
         assert_eq!(verify.ok, 3);
+        assert!(verify.healthy());
+    }
+
+    #[test]
+    fn previews_unlinked_inodes_with_block_bitmap_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("ext4.img");
+        let image = build_ext4(&source);
+        let destination = dir.path().join("out");
+        std::fs::create_dir(&destination).unwrap();
+        let target = device::inspect_target(&source).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let mut options = options(&destination);
+        options.orphan_inodes = true;
+        let plan = plan(&target, &options, &cancel, |_| {}).unwrap();
+        assert_eq!(plan.entries.len(), 5);
+
+        let free = plan
+            .entries
+            .iter()
+            .find(|entry| entry.path == "inode_17.bin")
+            .unwrap();
+        assert_eq!(free.kind, EntryKind::Deleted);
+        assert_eq!(free.state, EntryState::Ready);
+        assert_eq!(free.recoverable_size, 100);
+        assert_eq!(free.runs[0].start, 34);
+
+        let reused = plan
+            .entries
+            .iter()
+            .find(|entry| entry.path == "inode_18.bin")
+            .unwrap();
+        assert_eq!(reused.state, EntryState::Overwritten);
+        assert_eq!(reused.recoverable_size, 0);
+        assert!(plan.notes.iter().any(|note| note.contains("unlinked inode")));
+
+        let report = export(&target, &plan, &cancel, |_| {}).unwrap();
+        assert_eq!(report.bytes_written, 100 + 3072 + BLOCK as u64 + 100);
+        assert_eq!(
+            std::fs::read(destination.join("deleted/inode_17.bin")).unwrap(),
+            image[34 * BLOCK..34 * BLOCK + 100]
+        );
+        assert!(!destination.join("deleted/inode_18.bin").exists());
+
+        let verify = verify_export(&report.manifest_path).unwrap();
+        assert_eq!(verify.checked, 5);
+        assert_eq!(verify.ok, 4);
+        assert_eq!(verify.skipped, 1);
         assert!(verify.healthy());
     }
 }

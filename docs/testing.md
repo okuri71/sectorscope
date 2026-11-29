@@ -9,7 +9,7 @@ root, which keeps the suite safe to run anywhere.
 cargo test -p sectorscope-core
 ```
 
-Current coverage (82 tests, all passing):
+Current coverage (83 tests, all passing):
 
 | Area | Tests |
 | --- | --- |
@@ -27,7 +27,7 @@ Current coverage (82 tests, all passing):
 | Image | byte-for-byte copy, preflight, destination guard, fast-skip zeros, resume offset, rate limit |
 | FAT salvage | FAT12/FAT32 boot parsing, VFAT LFN checksum/assembly, live/deleted/nested planning, fragmented chains, overwritten detection, lost chains, export + verify + resume |
 | exFAT salvage | boot geometry, entry sets and UTF-16 names, `NoFatChain` contiguous files, FAT-chained fragments, deleted entries, bitmap-based lost chains, export + verify |
-| ext4 salvage | ext2/ext3/ext4 naming from feature flags, extent trees, sparse holes, legacy block maps, directory walk, export + verify |
+| ext4 salvage | ext2/ext3/ext4 naming from feature flags, extent trees, sparse holes, legacy block maps, directory walk, unlinked-inode preview with block-bitmap states, export + verify |
 | Hex | window reads, short read, past-end handling, ASCII mapping, literal search with case folding, chunk-boundary match, printable-run extraction, hit limit and cancellation |
 | Partition | synthetic MBR primaries + extended chain, GPT entries and names, backup-header fallback when the primary CRC is bad, overlap/gap warnings |
 | Impact | bad/slow spans joined to files, destroyed vs damaged, unassigned bytes outside any file, intact filtering |
@@ -130,6 +130,10 @@ sectorscope-cli salvage "$D/ext4.img" --dest "$D/out" --export
 cmp "$D/hello.txt" "$D/out/live/HELLO.TXT"
 cmp "$D/blob.bin" "$D/out/live/sub/BLOB.BIN"
 sectorscope-cli verify "$D/out/sectorscope-fat-manifest.json"
+
+# unlinked-inode preview (after deleting a file with debugfs)
+/sbin/debugfs -w -R "rm sub/BLOB.BIN" "$D/ext4.img"
+sectorscope-cli salvage "$D/ext4.img" --dest "$D/out2" --orphan-inodes
 ```
 
 Verify that:
@@ -137,7 +141,9 @@ Verify that:
 - the plan names the filesystem `ext4`, the block count and the volume label,
 - `lost+found` appears as an empty directory and both files are `ready`,
 - the exported files match the originals byte for byte,
-- verification is healthy and a re-run writes nothing.
+- verification is healthy and a re-run writes nothing,
+- `--orphan-inodes` lists the deleted inode as `inode_<n>.bin` with a block
+  bitmap verdict, and the default plan does not scan for it.
 
 ## 6. Hex finder check
 

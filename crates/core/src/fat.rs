@@ -257,6 +257,10 @@ pub struct SalvageOptions {
     pub include_overwritten: bool,
     pub verify: bool,
     pub resume: bool,
+    /// ext2/3/4: scan the inode table for unlinked inodes whose directory
+    /// entries are gone. Names become inode-number placeholders.
+    #[serde(default)]
+    pub orphan_inodes: bool,
 }
 
 impl Default for SalvageOptions {
@@ -268,6 +272,7 @@ impl Default for SalvageOptions {
             include_overwritten: false,
             verify: true,
             resume: true,
+            orphan_inodes: false,
         }
     }
 }

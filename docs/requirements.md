@@ -46,7 +46,7 @@ deliver it. Status values: **Done** (Linux), **Partial**, **Roadmap**,
 | 37 | Keep the evidence trail together | Done | `core/evidence.rs` copies reports through `.part`+`fsync`+rename into a folder with CRC32 index and README; CLI `evidence`; GUI **Evidence bundle** |
 | 38 | Visual contact sheet of recovered images | Done | GUI **Recovery → Contact sheet** decodes JPEG/PNG/GIF copies into bounded thumbnails (`image` crate) |
 | 39 | exFAT directory salvage | Done | `core/fat.rs` parses exFAT boot geometry, entry sets, UTF-16 names, `NoFatChain` and FAT-chained files, deleted entries and the allocation bitmap; same plan/export/verify/impact pipeline |
-| 40 | ext2/3/4 directory salvage | Done (live entries) | `core/ext4.rs` reads the superblock, group descriptors and inode table, converts extent trees and legacy block maps to block runs, and preserves sparse holes and unwritten extents; `core/salvage.rs` detects the format; same export/verify/impact pipeline |
+| 40 | ext2/3/4 directory salvage | Done (live + orphan preview) | `core/ext4.rs` reads the superblock, group descriptors and inode table, converts extent trees and legacy block maps to block runs, preserves sparse holes and unwritten extents, and previews unlinked inodes with block-bitmap states; `core/salvage.rs` detects the format; same export/verify/impact pipeline |
 
 ## Notes on the honest gaps
 

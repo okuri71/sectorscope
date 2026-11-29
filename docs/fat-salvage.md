@@ -35,7 +35,7 @@ milestone; HFS+ comes last and APFS is out of scope for rebuilds.
 | FAT16 | Done | Small cards, DOS-era volumes |
 | FAT32 | Done | Large cards, USB sticks; 4 GiB per-file limit |
 | exFAT | Done | Entry sets, `NoFatChain` contiguous files, FAT-chained files, allocation bitmap, deleted entries |
-| ext2/3/4 | Done | Inode tree, extents, sparse holes, legacy block maps; live entries only |
+| ext2/3/4 | Done | Inode tree, extents, sparse holes, legacy block maps; opt-in unlinked-inode preview |
 | NTFS | Planned | Export/preview before any write |
 | HFS+ | Last | After the tractable formats |
 | APFS | Out of scope | No rebuild; export guidance only |
@@ -76,11 +76,23 @@ export writer as the FAT reader. It also handles:
 - **ext2 vs ext3 vs ext4 naming** — derived from the journal, extent, 64-bit
   and `meta_bg` feature flags, and shown in the plan.
 
-Deleted inodes are not recovered: their directory entry is gone, and guessing
-from unallocated inode-table slots is a different tool. Inline-data files are
-reported but not exported, and a volume with the encrypt feature warns that
-encrypted names stay unreadable. Symlinks and device/fifo/socket inodes are
-counted and skipped.
+**Unlinked-inode preview** is opt-in (`--orphan-inodes`, or the GUI checkbox).
+It walks the whole inode table for regular inodes that no live directory entry
+references and that have lost their links or carry a delete time. Because the
+directory entry is gone, each candidate is named `inode_<n>.bin` and exported
+under `deleted/`. The block bitmap decides how much trust to place in it:
+
+- every block still free → `ready`;
+- some blocks reallocated since deletion → `partial`, with a warning giving the
+  reused block count;
+- every block reallocated → `overwritten`, so the file is not exported by
+  default.
+
+This is a preview, not a guaranteed recovery: ext4 may zero the inode on delete,
+and blocks may be reused at any time. It is off by default because the scan is
+linear in the inode count. Inline-data files are reported but not exported, and
+a volume with the encrypt feature warns that encrypted names stay unreadable.
+Symlinks and device/fifo/socket inodes are counted and skipped.
 
 ## What the plan contains
 
@@ -248,8 +260,8 @@ The **Filesystem salvage** tab mirrors the CLI and auto-detects FAT, exFAT or
 ext4 from the boot region:
 
 1. choose a destination directory;
-2. toggle deleted entries, orphaned chains, overwritten placeholders,
-   verification and resume;
+2. toggle deleted entries, unlinked-inode preview (ext2/3/4), orphaned chains,
+   overwritten placeholders, verification and resume;
 3. **Build plan** — read-only, shows geometry, per-entry state, the space
    breakdown and a green/red fits verdict;
 4. **Export now** — enabled only when the plan fits; the global progress strip
@@ -266,8 +278,9 @@ ext4 from the boot region:
   its start cluster to the end of its allocation run. exFAT orphan detection
   depends on a readable allocation bitmap; without one it falls back to the
   FAT chain and misses contiguous orphans.
-- **ext2/3/4 recovery covers live entries only.** Deleted inodes, inline data
-  and encrypted names are reported honestly instead of guessed.
+- **ext2/3/4 orphan preview depends on what the filesystem left behind.**
+  Deleted inodes without a usable extent root, inline data and encrypted names
+  are reported honestly instead of guessed.
 - **NTFS is not parsed yet.** It still uses the read-only check/repair plans
   and raw carving.
 

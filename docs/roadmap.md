@@ -12,9 +12,9 @@ current design direction.
    continue, matching the CLI's `--resume`.
 3. **More carved types** — HEIC, MP4/MOV, DOCX internals, SQLite, RAW camera
    formats. The engine is type-agnostic; each type is a start/end/validator.
-4. **Deleted-entry recovery for ext4 and NTFS** — read unallocated inodes and
-   MFT records to recover deleted and fragmented files, as a complement to the
-   live-tree export and contiguous carving.
+4. **Deleted-entry recovery for ext4 and NTFS** — recover names for unlinked
+   ext4 inodes and read NTFS MFT records to reach deleted and fragmented files,
+   as a complement to the live-tree export and contiguous carving.
 5. **Copy/imaging mode with `ddrescue`-style maps** — image a failing drive
    with multi-pass retries, then analyse the image.
 

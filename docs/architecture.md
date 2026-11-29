@@ -21,7 +21,7 @@ sectorscope/
 │   │       ├── space.rs       # export space preflight and blockers
 │   │       ├── image.rs       # offset-preserving imaging, map, resume, rate limit
 │   │       ├── fat.rs         # FAT12/16/32 + exFAT parser, salvage plan, verified export
-│   │       ├── ext4.rs        # ext2/3/4 inode, extent and block-map reader
+│   │       ├── ext4.rs        # ext2/3/4 inode, extent, block-map and orphan preview
 │   │       ├── salvage.rs     # boot-region detection + shared plan/export dispatch
 │   │       ├── impact.rs      # bad/slow media ranges → named files
 │   │       ├── partition.rs   # read-only MBR/GPT/extended-chain forensics

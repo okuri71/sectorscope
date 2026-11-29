@@ -210,6 +210,7 @@ struct SalvageUi {
     destination: String,
     include_deleted: bool,
     lost_chains: bool,
+    orphan_inodes: bool,
     include_overwritten: bool,
     verify: bool,
     resume: bool,
@@ -229,6 +230,7 @@ impl Default for SalvageUi {
             destination: default_salvage_destination(),
             include_deleted: true,
             lost_chains: false,
+            orphan_inodes: false,
             include_overwritten: false,
             verify: true,
             resume: true,
@@ -1108,6 +1110,7 @@ impl SectorScopeApp {
             include_overwritten: self.salvage.include_overwritten,
             verify: self.salvage.verify,
             resume: self.salvage.resume,
+            orphan_inodes: self.salvage.orphan_inodes,
         };
         self.salvage.cancel.store(false, Ordering::SeqCst);
         self.salvage.running = true;
@@ -4255,6 +4258,10 @@ impl SectorScopeApp {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.salvage.include_deleted, "Include deleted entries");
                 ui.checkbox(&mut self.salvage.lost_chains, "Export orphaned chains");
+                ui.checkbox(
+                    &mut self.salvage.orphan_inodes,
+                    "Preview unlinked inodes (ext2/3/4)",
+                );
                 ui.checkbox(
                     &mut self.salvage.include_overwritten,
                     "Include overwritten (empty placeholder)",

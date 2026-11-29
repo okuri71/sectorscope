@@ -121,6 +121,9 @@ enum Commands {
         /// Export orphaned allocations as raw lost+found files
         #[arg(long)]
         lost_chains: bool,
+        /// ext2/3/4: preview unlinked inodes as deleted/inode_<n>.bin
+        #[arg(long)]
+        orphan_inodes: bool,
         /// Export zero-byte placeholders for fully overwritten entries
         #[arg(long)]
         include_overwritten: bool,
@@ -418,6 +421,7 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             export,
             no_deleted,
             lost_chains,
+            orphan_inodes,
             include_overwritten,
             no_verify,
             no_resume,
@@ -429,6 +433,7 @@ fn run(cli: Cli, cancel: &AtomicBool) -> Result<i32> {
             export,
             !no_deleted,
             lost_chains,
+            orphan_inodes,
             include_overwritten,
             !no_verify,
             !no_resume,
@@ -1621,6 +1626,7 @@ fn cmd_salvage(
     do_export: bool,
     include_deleted: bool,
     lost_chains: bool,
+    orphan_inodes: bool,
     include_overwritten: bool,
     verify: bool,
     resume: bool,
@@ -1637,6 +1643,7 @@ fn cmd_salvage(
         include_overwritten,
         verify,
         resume,
+        orphan_inodes,
     };
 
     let mut progress = Progress::new(json);
