@@ -19,7 +19,7 @@ Written 2026-11-29. The repo is at `sectorscope` (the
 
 Latest commit:
 
-- M8: named check blockers, CLI dry-run test and Windows CI (tag `m8f`): the
+- `3c79bdc` M8: named check blockers, CLI dry-run test and Windows CI (tag `m8f`): the
   Check tab now names every failing gate instead of only disabling the button,
   `check` dry-run line formatting is pure and tested for `chkdsk`/`fsck_hfs`,
   and a `windows-latest` job compiles the workspace including test targets.
